@@ -10,6 +10,7 @@ mod dns_seeds;
 pub mod emission_worker;
 pub mod organise_worker;
 pub mod p2p_health;
+mod peer_address_book;
 pub mod peer_reconnector;
 pub mod request_response_handler;
 pub mod request_sender;
@@ -28,7 +29,6 @@ use crate::node::p2p_message_handlers::receivers::block_receiver::BlockReceiverH
 use crate::node::p2p_message_handlers::senders::build_handshake_message;
 use crate::node::request_response_handler::RequestResponseHandler;
 use crate::node::request_response_handler::block_fetcher::BlockFetcherHandle;
-use crate::node::request_sender::RequestSender;
 use crate::node::response_worker::ResponseWorkerSender;
 use crate::node::validation_worker::ValidationSender;
 #[cfg(test)]
@@ -38,7 +38,7 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::share_block::ShareBlock;
 use crate::shares::validation::ShareValidator;
-use behaviour::request_response::network_prologue;
+use behaviour::request_response::{RequestResponseEvent, network_prologue};
 use behaviour::{P2PoolBehaviour, P2PoolBehaviourEvent};
 use libp2p::PeerId;
 use libp2p::SwarmBuilder;
@@ -46,20 +46,22 @@ use libp2p::core::transport::{Boxed, Transport};
 use libp2p::dns::tokio::Transport as DnsTransport;
 use libp2p::identify;
 use libp2p::ping::Failure;
-use libp2p::request_response::ResponseChannel;
+use libp2p::request_response::{
+    Message as RequestResponseMessage, OutboundFailure, OutboundRequestId, ResponseChannel,
+};
 use libp2p::tcp::Config as TcpConfig;
 use libp2p::tcp::tokio::{TcpStream, Transport as TcpTransport};
 use libp2p::{
     Multiaddr, Swarm,
     kad::{Event as KademliaEvent, QueryResult},
-    swarm::{ConnectionError, SwarmEvent, dial_opts::DialOpts},
+    swarm::{ConnectionError, ConnectionId, SwarmEvent, dial_opts::DialOpts},
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
@@ -93,13 +95,17 @@ pub enum SwarmSend<C> {
     /// subsequent broadcasts of the same block are suppressed.
     BroadcastBlock(ShareBlock),
     Disconnect(PeerId),
+    /// Close only the link that returned a consensus-invalid block.
+    DisconnectForInvalidBlock(ConnectionId),
     /// Dial an address once, without reconnect tracking. Used for
     /// addresses returned by DNS seeds.
     Dial(Multiaddr),
 }
 
+use connection_tracker::refill::OutboundRefill;
 use connection_tracker::{BlockedIps, ConnectionAction, ConnectionTracker, PING_FAILURE_THRESHOLD};
 use dial_filter::DialFilter;
+use peer_address_book::{DisconnectReason, PeerAddressBook};
 
 /// Close a connection after this long with no streams in use and no protocol
 /// asking to keep it alive.
@@ -178,6 +184,7 @@ where
 
 /// Node is the main struct that represents the node
 struct Node {
+    peer_address_book: PeerAddressBook,
     swarm: Swarm<P2PoolBehaviour>,
     swarm_tx: mpsc::Sender<SwarmSend<ResponseChannel<Message>>>,
     swarm_rx: mpsc::Receiver<SwarmSend<ResponseChannel<Message>>>,
@@ -186,6 +193,10 @@ struct Node {
     monitoring_event_sender: MonitoringEventSender,
     peer_reconnector: peer_reconnector::PeerReconnector,
     connection_tracker: ConnectionTracker,
+    outbound_refill: Option<OutboundRefill>,
+    /// The first connection to a peer sends a handshake. Track its request
+    /// until libp2p reports a response, a failure, or the connection closes.
+    pending_handshakes: HashMap<ConnectionId, OutboundRequestId>,
     /// Whether an external address has been confirmed and advertised
     external_address_confirmed: bool,
     /// Cached TCP port of a listener other hosts may reach. None for a
@@ -350,14 +361,22 @@ impl Node {
         let peer_reconnector = peer_reconnector::PeerReconnector::new(&config.network.dial_peers);
 
         let mut node = Self {
+            peer_address_book: PeerAddressBook::default(),
             swarm,
             swarm_tx,
             swarm_rx,
             chain_store_handle,
             request_response_handler,
             monitoring_event_sender,
+            outbound_refill: if cfg!(feature = "experimental-outbound-refill") {
+                OutboundRefill::new(&config.network)
+            } else {
+                None
+            },
+            connection_tracker: ConnectionTracker::new(blocked_ips)
+                .with_dial_peers(peer_reconnector.configured_addresses()),
             peer_reconnector,
-            connection_tracker: ConnectionTracker::new(blocked_ips),
+            pending_handshakes: HashMap::with_capacity(config.network.dial_peers.len()),
             external_address_confirmed,
             listen_port,
             has_bootstrapped_kad: false,
@@ -402,6 +421,7 @@ impl Node {
     pub(crate) fn p2p_health(&self) -> P2pHealth {
         P2pHealth {
             connected_peers: self.connection_tracker.connected_peer_count(),
+            outbound_peers: self.connection_tracker.outbound_peer_count(),
             connections_total: self.connection_tracker.connections_total(),
             ping_failures_total: self.connection_tracker.ping_failures_total(),
             connections_closed_unresponsive_total: self
@@ -414,10 +434,24 @@ impl Node {
         }
     }
 
+    /// Plan a single dial from the existing routing table, without I/O.
+    fn next_outbound_dial(&mut self) -> Option<DialOpts> {
+        let refill = self.outbound_refill.as_mut()?;
+        let network = self.swarm.network_info();
+        let counters = network.connection_counters();
+        refill.next_dial(
+            &self.connection_tracker,
+            &mut self.swarm.behaviour_mut().kademlia,
+            counters.num_established_outgoing(),
+            counters.num_pending_outgoing(),
+        )
+    }
+
     /// Dial any configured dial_peers that are not connected and have no dial
     /// in flight. Called once from Node::new and then on the reconnect timer.
     /// Each started dial's ConnectionId is handed to the reconnector so the
-    /// outcome can be matched back to it.
+    /// outcome can be matched back to it. After configured peers have had
+    /// priority, optionally fill one vacant slot from Kademlia.
     fn attempt_reconnections(&mut self) {
         let connected_dial_addresses = self.connection_tracker.connected_dial_addresses();
         let addresses = self
@@ -437,6 +471,11 @@ impl Node {
                     self.peer_reconnector.record_dial_failure(&address);
                 }
             }
+        }
+        if let Some(dial) = self.next_outbound_dial()
+            && let Err(error) = self.swarm.dial(dial)
+        {
+            debug!(%error, "Could not start discovered peer dial");
         }
     }
 
@@ -467,6 +506,7 @@ impl Node {
     }
 
     /// Handle swarm events, these are events that are generated by the libp2p library
+    /// A handshake timeout closes only the connection that sent it.
     pub fn handle_swarm_event(
         &mut self,
         event: SwarmEvent<P2PoolBehaviourEvent>,
@@ -500,10 +540,14 @@ impl Node {
                 self.peer_reconnector
                     .record_connection_established(connection_id);
 
-                match self
+                let action = self
                     .connection_tracker
-                    .handle_established(peer_id, &endpoint)
-                {
+                    .handle_established(peer_id, &endpoint);
+                if let ConnectionAction::Accept(info) = &action {
+                    self.peer_address_book
+                        .connected(connection_id, info.ip, info.connected_at);
+                }
+                match action {
                     ConnectionAction::Block => {
                         let _ = self.swarm.disconnect_peer_id(peer_id);
                         return Ok(());
@@ -511,17 +555,26 @@ impl Node {
                     // A further connection to an already connected peer needs
                     // none of the per-peer setup: re-running add_peer would
                     // replace the peer's request service and drop its queue.
-                    ConnectionAction::Accept(ref peer_info) if num_established.get() > 1 => {
-                        info!(
-                            "{:?} connection {} to already connected peer {} ({} open)",
-                            peer_info.direction, connection_id, peer_id, num_established
-                        );
-                        return Ok(());
-                    }
                     ConnectionAction::Accept(ref peer_info) => {
+                        if endpoint.is_dialer() {
+                            self.connection_tracker
+                                .record_outbound_connection(&peer_id, connection_id);
+                        }
+                        if num_established.get() > 1 {
+                            info!(
+                                "{:?} connection {} to already connected peer {} ({} open)",
+                                peer_info.direction, connection_id, peer_id, num_established
+                            );
+                            return Ok(());
+                        }
                         match build_handshake_message(&self.chain_store_handle) {
                             Ok(handshake_message) => {
-                                self.swarm.send_request(&peer_id, handshake_message);
+                                let request_id = self
+                                    .swarm
+                                    .behaviour_mut()
+                                    .request_response
+                                    .send_request(&peer_id, handshake_message);
+                                self.pending_handshakes.insert(connection_id, request_id);
                                 debug!(
                                     "{:?} connection {} established, handshake sent to peer: {}",
                                     peer_info.direction, connection_id, peer_id
@@ -553,10 +606,13 @@ impl Node {
                 cause,
                 ..
             } => {
+                self.pending_handshakes.remove(&connection_id);
                 self.connection_tracker.clear_ping_failures(connection_id);
                 self.connection_tracker
-                    .handle_closed(&peer_id, num_established);
+                    .handle_closed(&peer_id, connection_id, num_established);
                 let close_cause = connection_close_cause(cause.as_ref());
+                self.peer_address_book
+                    .closed(connection_id, close_cause, Instant::now());
                 if num_established > 0 {
                     info!(
                         "Closed connection {connection_id} to peer {peer_id} ({close_cause}), {num_established} still open"
@@ -601,12 +657,49 @@ impl Node {
                     self.handle_ping_event(ping_event);
                     Ok(())
                 }
-                P2PoolBehaviourEvent::RequestResponse(request_response_event) => self
-                    .request_response_handler
-                    .handle_event(request_response_event, &mut self.swarm),
+                P2PoolBehaviourEvent::RequestResponse(event) => {
+                    if let Some(connection_id) = self.finish_handshake(&event) {
+                        warn!("Closing connection {connection_id} after handshake timeout");
+                        self.swarm.close_connection(connection_id);
+                    }
+                    self.request_response_handler
+                        .handle_event(event, &mut self.swarm)
+                }
             },
             _ => Ok(()),
         }
+    }
+
+    /// Retire a completed handshake and return the connection to close only
+    /// when libp2p timed out that request. Other requests may be in flight
+    /// on the same connection, and the peer may have other connections.
+    fn finish_handshake(&mut self, event: &RequestResponseEvent) -> Option<ConnectionId> {
+        if self.pending_handshakes.is_empty() {
+            return None;
+        }
+        let (connection_id, request_id, timed_out) = match event {
+            RequestResponseEvent::Message {
+                connection_id,
+                message: RequestResponseMessage::Response { request_id, .. },
+                ..
+            } => (connection_id, request_id, false),
+            RequestResponseEvent::OutboundFailure {
+                connection_id,
+                request_id,
+                error,
+                ..
+            } => (
+                connection_id,
+                request_id,
+                matches!(error, OutboundFailure::Timeout),
+            ),
+            _ => return None,
+        };
+        if self.pending_handshakes.get(connection_id) != Some(request_id) {
+            return None;
+        }
+        self.pending_handshakes.remove(connection_id);
+        timed_out.then_some(*connection_id)
     }
 
     /// Handle identify events, these are events that are generated by the identify protocol
@@ -765,11 +858,11 @@ impl Node {
 /// which side initiated an active close. Only the I/O error kind is reported,
 /// so peer addresses that some transports put in error messages never reach
 /// the log.
-fn connection_close_cause(cause: Option<&ConnectionError>) -> String {
+fn connection_close_cause(cause: Option<&ConnectionError>) -> DisconnectReason {
     match cause {
-        None => "active close".to_string(),
-        Some(ConnectionError::KeepAliveTimeout) => "keep-alive timeout".to_string(),
-        Some(ConnectionError::IO(io_error)) => format!("I/O error: {:?}", io_error.kind()),
+        None => DisconnectReason::Active,
+        Some(ConnectionError::KeepAliveTimeout) => DisconnectReason::KeepAliveTimeout,
+        Some(ConnectionError::IO(io_error)) => DisconnectReason::Io(io_error.kind()),
     }
 }
 
@@ -810,22 +903,32 @@ mod tests {
     };
     use crate::monitoring_events::create_monitoring_event_channel;
     use crate::node::Node;
+    use crate::node::behaviour::request_response::RequestResponseEvent;
+    use crate::node::messages::{HandshakeData, Message};
     use crate::node::p2p_message_handlers::receivers::block_receiver::create_block_receiver_channel;
     use crate::node::request_response_handler::block_fetcher::create_block_fetcher_channel;
     use crate::node::response_worker::create_response_worker_channel;
     use crate::node::validation_worker::create_validation_channel;
     use crate::test_utils::free_dual_stack_port;
+    use bitcoin::{BlockHash, hashes::Hash};
     use bitcoindrpc::BitcoinRpcConfig;
     use futures::StreamExt;
+    use libp2p::connection_limits::Exceeded;
+    #[cfg(feature = "experimental-outbound-refill")]
+    use libp2p::core::transport::dummy::DummyTransport;
     use libp2p::core::transport::timeout::TransportTimeoutError;
     use libp2p::core::transport::{DialOpts as TransportDialOpts, ListenerId, PortUse, Transport};
     use libp2p::core::{ConnectedPoint, Endpoint};
     use libp2p::ping::Failure;
-    use libp2p::swarm::{ConnectionError, ConnectionId, DialError, SwarmEvent};
+    use libp2p::request_response::{Message as RequestResponseMessage, OutboundFailure};
+    #[cfg(feature = "experimental-outbound-refill")]
+    use libp2p::swarm::{Config as SwarmConfig, Swarm, dummy};
+    use libp2p::swarm::{ConnectionError, ConnectionId, DialError, NetworkBehaviour, SwarmEvent};
     use libp2p::tcp::Config as TcpConfig;
     use libp2p::tcp::tokio::Transport as TcpTransport;
     use libp2p::{Multiaddr, PeerId, TransportError};
     use std::io;
+    use std::num::NonZeroU32;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tokio::time::advance;
@@ -1062,6 +1165,112 @@ mod tests {
         let node = build_test_node(config);
 
         assert!(node.dns_seeds.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_refused_inbound_connection_is_not_available_for_requests() {
+        let mut config = build_test_config("", None);
+        config.network.max_established_incoming = 0;
+        let mut node = build_test_node(config);
+        let behaviour = node.swarm.behaviour_mut();
+        let peer_id = PeerId::random();
+
+        let result = behaviour.handle_established_inbound_connection(
+            ConnectionId::new_unchecked(1),
+            peer_id,
+            &"/memory/1".parse().unwrap(),
+            &"/memory/2".parse().unwrap(),
+        );
+
+        assert!(result.is_err_and(|error| error.downcast_ref::<Exceeded>().is_some()));
+        assert!(!behaviour.request_response.is_connected(&peer_id));
+    }
+
+    #[tokio::test]
+    async fn test_refused_outbound_connection_is_not_available_for_requests() {
+        let mut config = build_test_config("", None);
+        config.network.max_established_per_peer = 0;
+        let mut node = build_test_node(config);
+        let behaviour = node.swarm.behaviour_mut();
+        let peer_id = PeerId::random();
+
+        let result = behaviour.handle_established_outbound_connection(
+            ConnectionId::new_unchecked(1),
+            peer_id,
+            &"/memory/2".parse().unwrap(),
+            Endpoint::Dialer,
+            PortUse::New,
+        );
+
+        assert!(result.is_err_and(|error| error.downcast_ref::<Exceeded>().is_some()));
+        assert!(!behaviour.request_response.is_connected(&peer_id));
+    }
+
+    #[cfg(not(feature = "experimental-outbound-refill"))]
+    #[tokio::test]
+    async fn test_refill_is_opt_in_even_when_dns_seeds_are_enabled() {
+        let mut config = build_test_config("", None);
+        config.network.dns_seed = true;
+        config.stratum.chain = Chain::Testnet5;
+        let node = build_test_node(config);
+        assert!(node.outbound_refill.is_none());
+    }
+
+    #[cfg(feature = "experimental-outbound-refill")]
+    #[tokio::test]
+    async fn test_refill_selects_known_peer_without_opening_network_connections() {
+        let mut config = build_test_config("", None);
+        config.network.dns_seed = true;
+        config.stratum.chain = Chain::Testnet5;
+        let mut node = build_test_node(config);
+        let peer = PeerId::random();
+        let address = "/ip4/1.2.3.4/tcp/46884".parse().unwrap();
+
+        node.swarm
+            .behaviour_mut()
+            .kademlia
+            .add_address(&peer, address);
+
+        let dial = node.next_outbound_dial().expect("vacant outbound slot");
+        assert_eq!(dial.get_peer_id(), Some(peer));
+        let mut isolated = Swarm::new(
+            DummyTransport::new().boxed(),
+            dummy::Behaviour,
+            PeerId::random(),
+            SwarmConfig::with_tokio_executor(),
+        );
+        isolated.dial(dial).unwrap();
+        assert_eq!(
+            isolated
+                .network_info()
+                .connection_counters()
+                .num_pending_outgoing(),
+            1
+        );
+        let event = isolated.next().await.unwrap();
+        assert!(matches!(event, SwarmEvent::OutgoingConnectionError {
+            peer_id: Some(failed), error: DialError::Transport(_), ..
+        } if failed == peer));
+        assert_eq!(
+            node.swarm
+                .network_info()
+                .connection_counters()
+                .num_pending(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_refill_stays_disabled_in_manual_only_mode() {
+        let mut node = build_test_node(build_test_config("", None));
+        let peer = PeerId::random();
+        let address = "/ip4/1.2.3.4/tcp/46884".parse().unwrap();
+        node.swarm
+            .behaviour_mut()
+            .kademlia
+            .add_address(&peer, address);
+
+        assert!(node.next_outbound_dial().is_none());
     }
 
     /// A node that does not listen still dials its configured peers.
@@ -1364,6 +1573,92 @@ mod tests {
         assert_eq!(node.swarm.external_addresses().count(), 0);
     }
 
+    #[tokio::test]
+    async fn test_handshake_timeout_selects_only_the_matching_connection_and_request() {
+        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0", None));
+        node.chain_store_handle
+            .expect_get_tip_height()
+            .return_once(|| Ok(Some(0)));
+        node.chain_store_handle
+            .expect_get_chain_tip()
+            .return_once(|| Ok(BlockHash::all_zeros()));
+        let peer = PeerId::random();
+        let connection_id = ConnectionId::new_unchecked(7);
+        node.handle_swarm_event(SwarmEvent::ConnectionEstablished {
+            peer_id: peer,
+            connection_id,
+            endpoint: ConnectedPoint::Listener {
+                local_addr: "/ip4/127.0.0.1/tcp/1234".parse().unwrap(),
+                send_back_addr: "/ip4/127.0.0.1/tcp/5678".parse().unwrap(),
+            },
+            num_established: NonZeroU32::MIN,
+            concurrent_dial_errors: None,
+            established_in: Duration::ZERO,
+        })
+        .unwrap();
+        let request_id = node.pending_handshakes[&connection_id];
+        let other_request = node.swarm.behaviour_mut().request_response.send_request(
+            &peer,
+            Message::GetShareBlocks(vec![], BlockHash::all_zeros()),
+        );
+        let other_timeout = RequestResponseEvent::OutboundFailure {
+            peer,
+            connection_id,
+            request_id: other_request,
+            error: OutboundFailure::Timeout,
+        };
+        node.handle_swarm_event(SwarmEvent::Behaviour(
+            P2PoolBehaviourEvent::RequestResponse(other_timeout),
+        ))
+        .unwrap();
+        assert_eq!(node.p2p_health().outbound_failures_total, 1);
+        assert_eq!(node.pending_handshakes[&connection_id], request_id);
+
+        let sibling_timeout = RequestResponseEvent::OutboundFailure {
+            peer,
+            connection_id: ConnectionId::new_unchecked(8),
+            request_id,
+            error: OutboundFailure::Timeout,
+        };
+        assert_eq!(node.finish_handshake(&sibling_timeout), None);
+
+        let timeout = RequestResponseEvent::OutboundFailure {
+            peer,
+            connection_id,
+            request_id,
+            error: OutboundFailure::Timeout,
+        };
+        assert_eq!(node.finish_handshake(&timeout), Some(connection_id));
+        assert!(node.pending_handshakes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_handshake_ack_clears_pending_request_without_closing() {
+        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0", None));
+        let peer = PeerId::random();
+        let connection_id = ConnectionId::new_unchecked(7);
+        let handshake = Message::Handshake(HandshakeData {
+            tip_height: 0,
+            tip_hash: BlockHash::all_zeros(),
+        });
+        let request_id = node
+            .swarm
+            .behaviour_mut()
+            .request_response
+            .send_request(&peer, handshake);
+        node.pending_handshakes.insert(connection_id, request_id);
+        let response = RequestResponseEvent::Message {
+            peer,
+            connection_id,
+            message: RequestResponseMessage::Response {
+                request_id,
+                response: Message::Ack,
+            },
+        };
+        assert_eq!(node.finish_handshake(&response), None);
+        assert!(node.pending_handshakes.is_empty());
+    }
+
     fn ping_failure(peer: PeerId, connection: ConnectionId) -> libp2p::ping::Event {
         libp2p::ping::Event {
             peer,
@@ -1474,6 +1769,39 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_outbound_peer_gauge_tracks_outbound_link_of_an_inbound_peer() {
+        let mut node = build_test_node(build_test_config("", None));
+        let peer_id = PeerId::random();
+        let inbound = ConnectedPoint::Listener {
+            local_addr: "/memory/1".parse().unwrap(),
+            send_back_addr: "/memory/2".parse().unwrap(),
+        };
+        node.connection_tracker
+            .handle_established(peer_id, &inbound);
+        assert_eq!(node.p2p_health().outbound_peers, 0);
+
+        node.handle_swarm_event(SwarmEvent::ConnectionEstablished {
+            peer_id,
+            connection_id: ConnectionId::new_unchecked(2),
+            endpoint: ConnectedPoint::Dialer {
+                address: "/ip4/1.2.3.4/tcp/46884".parse().unwrap(),
+                role_override: Endpoint::Dialer,
+                port_use: PortUse::New,
+            },
+            num_established: 2_u32.try_into().unwrap(),
+            concurrent_dial_errors: None,
+            established_in: Duration::ZERO,
+        })
+        .unwrap();
+        assert_eq!(node.p2p_health().outbound_peers, 1);
+
+        node.handle_swarm_event(connection_closed(peer_id, 2, 1))
+            .unwrap();
+        assert_eq!(node.p2p_health().outbound_peers, 0);
+        assert_eq!(node.p2p_health().connected_peers, 1);
+    }
+
     /// Closing one of two connections to a peer must keep its request service:
     /// removing it would drop the peer's queued requests while it is still
     /// connected. Only the last close tears the peer down.
@@ -1494,13 +1822,13 @@ mod tests {
 
     #[test]
     fn test_connection_close_cause_reports_active_close() {
-        assert_eq!(connection_close_cause(None), "active close");
+        assert_eq!(connection_close_cause(None).to_string(), "active close");
     }
 
     #[test]
     fn test_connection_close_cause_reports_keep_alive_timeout() {
         assert_eq!(
-            connection_close_cause(Some(&ConnectionError::KeepAliveTimeout)),
+            connection_close_cause(Some(&ConnectionError::KeepAliveTimeout)).to_string(),
             "keep-alive timeout"
         );
     }
@@ -1513,7 +1841,7 @@ mod tests {
             io::ErrorKind::ConnectionReset,
             "reset by /onion3/exampleonionaddress:56886",
         ));
-        let cause = connection_close_cause(Some(&error));
+        let cause = connection_close_cause(Some(&error)).to_string();
 
         assert_eq!(cause, "I/O error: ConnectionReset");
         assert!(!cause.contains("onion"));

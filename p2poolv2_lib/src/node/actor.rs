@@ -53,6 +53,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::ops::ControlFlow;
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info};
@@ -583,7 +584,8 @@ impl NodeActor {
                         break reason;
                     }
                 }
-                _ = reconnect_interval.tick(), if self.node.peer_reconnector.has_peers() => {
+                _ = reconnect_interval.tick(), if self.node.peer_reconnector.has_peers()
+                    || self.node.outbound_refill.is_some() => {
                     self.node.attempt_reconnections();
                 }
                 _ = sync_retry_interval.tick(), if !self.chain_store_handle.is_current() => {
@@ -660,6 +662,13 @@ impl NodeActor {
                     peer_knowledge,
                     &mut self.node.swarm,
                 );
+            }
+            SwarmSend::DisconnectForInvalidBlock(connection_id) => {
+                if self.node.swarm.close_connection(connection_id) {
+                    self.node
+                        .peer_address_book
+                        .record_invalid_block_disconnect(connection_id, Instant::now());
+                }
             }
             SwarmSend::Disconnect(peer_id) => {
                 if self.node.swarm.disconnect_peer_id(peer_id).is_err() {

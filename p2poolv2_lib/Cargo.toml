@@ -14,6 +14,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
+# Opt in to replenishing outbound connections from known Kademlia peers.
+experimental-outbound-refill = []
 hydrapool-pplns-accounting = []
 test-utils = ["dep:rand", "dep:tempfile", "p2poolv2_config/test-utils"]
 # No-PoW load-test simulation. Stubs out proof-of-work verification on the
