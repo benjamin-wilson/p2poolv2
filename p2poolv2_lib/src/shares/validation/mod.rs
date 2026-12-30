@@ -958,7 +958,8 @@ impl DefaultShareValidator {
     /// When prev_share_blockhash is not on the confirmed chain (e.g.
     /// during a candidate chain reorg), walks backward through the
     /// store to find the confirmed ancestor and includes the
-    /// intermediate candidate entries in the distribution.
+    /// intermediate candidate entries in the distribution. Eligibility
+    /// follows the bitcoin parent committed by this share.
     fn validate_bitcoin_payout(
         &self,
         share: &ShareBlock,
@@ -970,8 +971,13 @@ impl DefaultShareValidator {
             .expect("PPLNS window lock poisoned on write");
 
         let address_difficulty_map = window
-            .get_distribution_from_start_hash(share.header.prev_share_blockhash, chain_store_handle)
+            .get_distribution_for_parent(
+                share.header.prev_share_blockhash,
+                Some(share.header.bitcoin_header.prev_blockhash),
+                chain_store_handle,
+            )
             .map_err(|error| match error {
+                WindowError::NoEligibleShares => ValidationError::consensus(error.to_string()),
                 // The anchor is below the confirmed entries this node's window
                 // retains, and the window's oldest entry only moves forward
                 // with the confirmed tip, so no retry can bring it back into
@@ -4196,8 +4202,8 @@ mod tests {
         let addr_a_clone = address_a.clone();
         let addr_b_clone = address_b.clone();
         mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
+            .expect_get_distribution_for_parent()
+            .returning(move |_, _, _| {
                 let mut distribution = HashMap::with_capacity(2);
                 distribution.insert(addr_a_clone.clone(), 600u128);
                 distribution.insert(addr_b_clone.clone(), 400u128);
@@ -4266,8 +4272,8 @@ mod tests {
         let addr_a_clone = address_a.clone();
         let addr_b_clone = address_b.clone();
         mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
+            .expect_get_distribution_for_parent()
+            .returning(move |_, _, _| {
                 let mut distribution = HashMap::with_capacity(2);
                 distribution.insert(addr_a_clone.clone(), 600u128);
                 distribution.insert(addr_b_clone.clone(), 400u128);
@@ -4290,6 +4296,31 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_bitcoin_payout_proven_ineligible_window_is_consensus_failure() {
+        let mut share = TestShareBlockBuilder::new().build();
+        let anchor = BlockHash::from_byte_array([1; 32]);
+        let paying_parent = BlockHash::from_byte_array([2; 32]);
+        share.header.prev_share_blockhash = anchor;
+        share.header.bitcoin_header.prev_blockhash = paying_parent;
+        let mut window = PplnsWindow::default();
+        window
+            .expect_get_distribution_for_parent()
+            .withf(move |start, parent, _| *start == anchor && *parent == Some(paying_parent))
+            .times(1)
+            .return_once(|_, _, _| Err(WindowError::NoEligibleShares));
+
+        let error = validator()
+            .validate_bitcoin_payout(
+                &share,
+                &ChainStoreHandle::default(),
+                Arc::new(RwLock::new(window)),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), FailureKind::Consensus);
+        assert!(error.to_string().contains("no eligible shares or uncles"));
+    }
+
+    #[test]
     fn test_validate_bitcoin_payout_empty_window_returns_error() {
         let mut share_block = TestShareBlockBuilder::new()
             .miner_pubkey("020202020202020202020202020202020202020202020202020202020202020202")
@@ -4299,8 +4330,8 @@ mod tests {
         // Mock PplnsWindow returning empty distribution
         let mut mock_window = PplnsWindow::default();
         mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(|_, _| Ok(HashMap::new()));
+            .expect_get_distribution_for_parent()
+            .returning(|_, _, _| Ok(HashMap::new()));
         let pplns_window = Arc::new(RwLock::new(mock_window));
 
         let error = validator()
@@ -4343,8 +4374,8 @@ mod tests {
 
         let mut mock_window = PplnsWindow::default();
         mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(|_, _| {
+            .expect_get_distribution_for_parent()
+            .returning(|_, _, _| {
                 Err(WindowError::ReadFailure(
                     "prev_share_blockhash not found in PPLNS window".into(),
                 ))
@@ -4379,8 +4410,8 @@ mod tests {
         let anchor = share_block.header.prev_share_blockhash;
         let mut mock_window = PplnsWindow::default();
         mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
+            .expect_get_distribution_for_parent()
+            .returning(move |_, _, _| {
                 Err(WindowError::InsufficientEntries {
                     anchor,
                     oldest_cached_height: 5_000,
@@ -4477,8 +4508,8 @@ mod tests {
         let mut mock_window = PplnsWindow::default();
         let addr_a_clone = address_a.clone();
         mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| Ok(HashMap::from([(addr_a_clone.clone(), 1000u128)])));
+            .expect_get_distribution_for_parent()
+            .returning(move |_, _, _| Ok(HashMap::from([(addr_a_clone.clone(), 1000u128)])));
 
         let result = validator().validate_bitcoin_payout(
             &share_block,
@@ -4526,8 +4557,8 @@ mod tests {
         let mut mock_window = PplnsWindow::default();
         let addr_a_clone = address_a.clone();
         mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| Ok(HashMap::from([(addr_a_clone.clone(), 1000u128)])));
+            .expect_get_distribution_for_parent()
+            .returning(move |_, _, _| Ok(HashMap::from([(addr_a_clone.clone(), 1000u128)])));
 
         let result = validator().validate_bitcoin_payout(
             &share_block,
@@ -4577,8 +4608,8 @@ mod tests {
         let mut mock_window = PplnsWindow::default();
         let addr_a_clone = address_a.clone();
         mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| Ok(HashMap::from([(addr_a_clone.clone(), 100u128)])));
+            .expect_get_distribution_for_parent()
+            .returning(move |_, _, _| Ok(HashMap::from([(addr_a_clone.clone(), 100u128)])));
         let pplns_window = Arc::new(RwLock::new(mock_window));
 
         // The reconstructed coinbase will also have 1 sat to address_a,
@@ -4693,8 +4724,8 @@ mod tests {
         let miner_b_clone = miner_b.clone();
         let miner_c_clone = miner_c.clone();
         mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| {
+            .expect_get_distribution_for_parent()
+            .returning(move |_, _, _| {
                 let mut distribution = HashMap::with_capacity(3);
                 distribution.insert(miner_a_clone.clone(), 500u128);
                 distribution.insert(miner_b_clone.clone(), 300u128);
@@ -4796,8 +4827,8 @@ mod tests {
         let mut mock_window = PplnsWindow::default();
         let addr_a_clone = address_a.clone();
         mock_window
-            .expect_get_distribution_from_start_hash()
-            .returning(move |_, _| Ok(HashMap::from([(addr_a_clone.clone(), 1000u128)])));
+            .expect_get_distribution_for_parent()
+            .returning(move |_, _, _| Ok(HashMap::from([(addr_a_clone.clone(), 1000u128)])));
         let pplns_window = Arc::new(RwLock::new(mock_window));
 
         let validator = DefaultShareValidator::new(PoolDifficulty::default());

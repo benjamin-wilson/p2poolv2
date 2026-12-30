@@ -47,11 +47,26 @@ fn build_output_distribution(
     let bitcoin_difficulty =
         bitcoin::Target::from_compact(compact_target).difficulty(context.config.network());
 
+    let paying_parent = match context.config.mode {
+        PoolMode::P2poolv2 => {
+            Some(
+                template
+                    .previousblockhash
+                    .parse()
+                    .map_err(|error| WorkError {
+                        message: format!("Invalid template bitcoin parent: {error}"),
+                    })?,
+            )
+        }
+        PoolMode::Hydrapool => None,
+    };
+
     context
         .payout
-        .get_output_distribution(
+        .get_output_distribution_for_parent(
             &context.chain_store_handle,
             anchor,
+            paying_parent,
             bitcoin_difficulty,
             total_amount,
             &context.config,
@@ -236,15 +251,6 @@ mod tests {
     use std::str::FromStr;
     use tokio::sync::mpsc;
 
-    /// Create a mock payout that returns a fixed output distribution.
-    fn mock_payout_with_distribution(distribution: Vec<OutputPair>) -> MockPayoutDistribution {
-        let mut mock_payout = MockPayoutDistribution::default();
-        mock_payout
-            .expect_get_output_distribution()
-            .return_once(move |_, _, _, _, _| Ok(distribution));
-        mock_payout
-    }
-
     #[tokio::test]
     async fn test_build_notify_from_gbt_and_compare_to_expected() {
         let data = include_str!(
@@ -331,8 +337,8 @@ mod tests {
         // base does not move while confirmation is stalled.
         let mut mock_payout = MockPayoutDistribution::default();
         mock_payout
-            .expect_get_output_distribution()
-            .returning(|_, _, _, _, _| Err("no payout distribution for anchor".into()));
+            .expect_get_output_distribution_for_parent()
+            .returning(|_, _, _, _, _, _| Err("no payout distribution for anchor".into()));
 
         let task_handle = tokio::spawn(async move {
             start_notify(
@@ -406,8 +412,8 @@ mod tests {
         }];
         let mut mock_payout = MockPayoutDistribution::default();
         mock_payout
-            .expect_get_output_distribution()
-            .returning(move |_, _, _, _, _| Ok(test_distribution.clone()));
+            .expect_get_output_distribution_for_parent()
+            .returning(move |_, _, _, _, _, _| Ok(test_distribution.clone()));
 
         let task_handle = tokio::spawn(async move {
             start_notify(
@@ -506,7 +512,16 @@ mod tests {
                 .assume_checked(),
             amount: Amount::from_sat(template.coinbasevalue),
         }];
-        let mock_payout = mock_payout_with_distribution(test_distribution);
+        let template_parent = template.previousblockhash.clone();
+        let mut mock_payout = MockPayoutDistribution::default();
+        mock_payout
+            .expect_get_output_distribution_for_parent()
+            .withf(move |_, anchor, parent, _, _, _| {
+                *anchor == genesis_hash
+                    && parent.is_some_and(|hash| hash.to_string() == template_parent)
+            })
+            .times(1)
+            .return_once(move |_, _, _, _, _, _| Ok(test_distribution));
 
         let mut context = NotifyContext {
             chain_store_handle,
@@ -585,8 +600,9 @@ mod tests {
         let distribution = vec![payout_output.clone()];
         let mut mock_payout = MockPayoutDistribution::default();
         mock_payout
-            .expect_get_output_distribution()
-            .return_once(move |_, _, _, _, _| Ok(distribution));
+            .expect_get_output_distribution_for_parent()
+            .withf(|_, _, parent, _, _, _| parent.is_none())
+            .return_once(move |_, _, _, _, _, _| Ok(distribution));
         let pool_signature = b"test_pool";
         let mut context = NotifyContext {
             chain_store_handle,

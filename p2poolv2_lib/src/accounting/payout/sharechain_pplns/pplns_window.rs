@@ -18,10 +18,12 @@ use crate::shares::chain::chain_store_handle::ConfirmedHeaderResult;
 use crate::shares::share_block::ShareHeader;
 use bitcoin::Address;
 use bitcoin::BlockHash;
+use bitcoin::hashes::Hash;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::ops::Index;
+use std::sync::Arc;
 use tracing::debug;
 
 /// The PPLNS window: a coinbase pays `PPLNS_WINDOW_SHARES` shares, each
@@ -127,6 +129,42 @@ const MAX_REORG_SCAN_DEPTH: usize = 100;
 /// Based on typical PPLNS window of ~6 hours (6 shares/min * 60 * 6).
 const INITIAL_ENTRIES_CAPACITY: usize = 2160;
 
+/// Verified bitcoin ancestry, queried once for each active payout calculation.
+#[cfg_attr(test, mockall::automock)]
+pub trait BitcoinAncestry: Send + Sync + fmt::Debug {
+    /// Obtain an immutable view of the chain ending at the paying share's
+    /// bitcoin parent. Missing history must be reported as a read failure.
+    fn eligible_parents(
+        &self,
+        paying_parent: BlockHash,
+    ) -> Result<Arc<dyn BitcoinEligibility>, Box<dyn Error + Send + Sync>>;
+}
+
+/// Eligibility relative to a single paying chain. A parent is eligible
+/// when it or its own parent is on that chain. Unknown history returns
+/// `None` so the caller can retry after the missing headers arrive.
+#[cfg_attr(test, mockall::automock)]
+pub trait BitcoinEligibility: Send + Sync {
+    fn is_eligible(&self, parent: &BlockHash) -> Option<bool>;
+}
+
+/// The predefined share genesis has no bitcoin parent. Every other
+/// entry needs a verified header in the paying chain's view.
+#[derive(PartialEq)]
+enum BitcoinParent {
+    Genesis,
+    Header(BlockHash),
+}
+
+struct BitcoinPayoutRule {
+    activation_height: u32,
+    genesis_hash: BlockHash,
+    ancestry: Arc<dyn BitcoinAncestry>,
+    /// Consecutive shares usually mine on the same bitcoin block. Keep
+    /// a single shared parent across each run, freed on eviction.
+    last_parent: Option<Arc<BitcoinParent>>,
+}
+
 /// A cached confirmed share entry with only the fields needed for payout.
 struct ConfirmedEntry {
     blockhash: BlockHash,
@@ -134,6 +172,7 @@ struct ConfirmedEntry {
     height: u32,
     /// Internal key mapping the miner address in AddressKeys.
     internal_key: usize,
+    bitcoin_parent: Option<Arc<BitcoinParent>>,
     /// Difficulty of the share
     difficulty: u128,
     /// Uncle entries, if any, referenced by the share
@@ -269,9 +308,11 @@ enum WindowStopReason {
 }
 
 /// A cached uncle entry with only the fields needed for payout.
+#[derive(Clone)]
 struct UncleEntry {
     /// Internal key mapping the miner address in AddressKeys.
     internal_key: usize,
+    bitcoin_parent: Option<Arc<BitcoinParent>>,
     /// Base difficulty of the uncle share before weighting.
     difficulty: u128,
 }
@@ -283,12 +324,12 @@ type CandidateWalk = (Vec<(BlockHash, ShareHeader)>, usize);
 
 /// Why a payout distribution could not be produced.
 ///
-/// The two cases need opposite responses from validation, which is the only
-/// reason they are distinguished: `Truncated` is permanent for this node and
-/// drops the share, while everything else may still resolve and leaves it for
-/// a retry.
+/// Only a complete nonempty window with no eligible work is a consensus
+/// failure. A truncated window is dropped and incomplete history can retry.
 #[derive(Debug)]
 pub enum WindowError {
+    /// Every paid slot and uncle is provably off the paying chain.
+    NoEligibleShares,
     /// The walk ran out of cached entries before reaching either bound, and
     /// the cache no longer reaches the chain start. The anchor sits deeper
     /// than the retained buffer (see `PPLNS_WINDOW_BUFFER_DIVISOR`), and since
@@ -307,6 +348,9 @@ pub enum WindowError {
 impl fmt::Display for WindowError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            WindowError::NoEligibleShares => {
+                write!(formatter, "PPLNS window has no eligible shares or uncles")
+            }
             WindowError::InsufficientEntries {
                 anchor,
                 oldest_cached_height,
@@ -351,6 +395,7 @@ pub struct PplnsWindow {
     cached_top_height: Option<u32>,
     /// Address internal key mapping
     address_keys: AddressKeys,
+    bitcoin_rule: Option<BitcoinPayoutRule>,
     /// Bitcoin network used for computing integer difficulty from Target.
     pub(crate) network: bitcoin::Network,
     /// Number of shares in the payout window. Defaults to
@@ -370,10 +415,29 @@ impl PplnsWindow {
             cached_tip_blockhash: None,
             cached_top_height: None,
             address_keys: AddressKeys::default(),
+            bitcoin_rule: None,
             network,
             max_window_shares: PPLNS_WINDOW_SHARES,
             maturity_skip: COINBASE_MATURITY,
         }
+    }
+
+    /// Enable bitcoin ancestry checks at a paying share height. Reload
+    /// cached entries on the next update so their bitcoin parents and the
+    /// configured share genesis are available across the fork boundary.
+    pub fn set_bitcoin_ancestry(
+        &mut self,
+        activation_height: u32,
+        genesis_hash: BlockHash,
+        ancestry: Arc<dyn BitcoinAncestry>,
+    ) {
+        self.invalidate();
+        self.bitcoin_rule = Some(BitcoinPayoutRule {
+            activation_height,
+            genesis_hash,
+            ancestry,
+            last_parent: None,
+        });
     }
 
     /// Test-only constructor with an injectable maturity depth and window
@@ -393,6 +457,12 @@ impl PplnsWindow {
 }
 
 impl PplnsWindow {
+    /// A configured fork needs the anchor resolved even for a zero-value
+    /// job, since an entirely ineligible window must never yield work.
+    pub(super) fn has_bitcoin_ancestry(&self) -> bool {
+        self.bitcoin_rule.is_some()
+    }
+
     /// Check whether the cache has any confirmed entries.
     pub fn is_empty(&self) -> bool {
         self.confirmed_entries.is_empty()
@@ -403,7 +473,19 @@ impl PplnsWindow {
         self.network
     }
 
-    /// Read-only payout distribution starting from a given blockhash.
+    /// Compute a legacy distribution. This fails once a paying bitcoin
+    /// parent is required at the resolved paying share height.
+    pub fn get_distribution_from_start_hash(
+        &mut self,
+        start_hash: BlockHash,
+        chain_store_handle: &ChainStoreHandle,
+    ) -> Result<HashMap<Address, u128>, WindowError> {
+        self.get_distribution_for_parent(start_hash, None, chain_store_handle)
+    }
+
+    /// Payout distribution anchored on the paying share's two parents.
+    /// Once activated, apply the verified bitcoin ancestry rule to each
+    /// mature slot and its uncles, preserving the window's slot count.
     ///
     /// Walks backward from start_hash through parent pointers until
     /// finding a confirmed entry in the window. Candidate entries
@@ -441,9 +523,10 @@ impl PplnsWindow {
     /// then depend on where eviction has trimmed the back, which is a function
     /// of this node's tip rather than of the chain, so a truncated distribution
     /// is refused rather than returned.
-    pub fn get_distribution_from_start_hash(
+    pub fn get_distribution_for_parent(
         &mut self,
         start_hash: BlockHash,
+        paying_parent: Option<BlockHash>,
         chain_store_handle: &ChainStoreHandle,
     ) -> Result<HashMap<Address, u128>, WindowError> {
         let (candidate_entries, confirmed_start_index) =
@@ -451,13 +534,16 @@ impl PplnsWindow {
         let paying_height = self.paying_height(&candidate_entries, confirmed_start_index);
         let immature_share_count = self.immature_share_count(paying_height);
 
+        let eligibility = self.eligibility_for_payment(paying_height, paying_parent)?;
+
         let mut difficulty_by_key = vec![0u128; self.address_keys.len()];
-        let stop_reason = self.accumulate_window_difficulty(
+        let (stop_reason, no_eligible_work) = self.accumulate_window_difficulty(
             &candidate_entries,
             confirmed_start_index,
             immature_share_count,
             &mut difficulty_by_key,
-        );
+            eligibility.as_deref(),
+        )?;
 
         if stop_reason == WindowStopReason::OutOfEntries && !self.reaches_chain_start() {
             return Err(WindowError::InsufficientEntries {
@@ -470,7 +556,31 @@ impl PplnsWindow {
             });
         }
 
+        if no_eligible_work {
+            return Err(WindowError::NoEligibleShares);
+        }
+
         Ok(self.collect_distribution(&difficulty_by_key))
+    }
+
+    /// Read a fresh snapshot even for the same paying parent, since the
+    /// header store may now contain previously missing share parents.
+    fn eligibility_for_payment(
+        &self,
+        paying_height: usize,
+        paying_parent: Option<BlockHash>,
+    ) -> Result<Option<Arc<dyn BitcoinEligibility>>, Box<dyn Error + Send + Sync>> {
+        let Some(rule) = self
+            .bitcoin_rule
+            .as_ref()
+            .filter(|rule| paying_height >= rule.activation_height as usize)
+        else {
+            return Ok(None);
+        };
+        let parent = paying_parent
+            .filter(|hash| *hash != BlockHash::all_zeros())
+            .ok_or("Missing bitcoin parent for active PPLNS payout")?;
+        rule.ancestry.eligible_parents(parent).map(Some)
     }
 
     /// Whether the oldest cached entry is the first block of the chain, so a
@@ -575,9 +685,11 @@ impl PplnsWindow {
             .map(|(blockhash, header)| {
                 let difficulty = header.get_difficulty(self.network);
                 let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table);
+                let bitcoin_parent = self.cache_bitcoin_parent(header, None);
                 self.build_confirmed_entry(
                     *blockhash,
                     0,
+                    bitcoin_parent,
                     header.miner_bitcoin_address.clone(),
                     difficulty,
                     uncle_entries,
@@ -631,7 +743,8 @@ impl PplnsWindow {
     /// confirmed entry point, skip the first `immature_share_count`, and
     /// accumulate difficulty per address for the next `max_window_shares`.
     ///
-    /// Returns the reason the walk stopped. `OutOfEntries` means the cache
+    /// Returns the stop reason and whether every slot and uncle in a
+    /// nonempty walk was ineligible. `OutOfEntries` means the cache
     /// itself ran out, which is the one stop reason that is not a property of
     /// the chain: the caller must check whether eviction has trimmed the back
     /// before trusting the result.
@@ -641,8 +754,10 @@ impl PplnsWindow {
         confirmed_start_index: usize,
         immature_share_count: usize,
         difficulty_by_key: &mut [u128],
-    ) -> WindowStopReason {
+        eligibility: Option<&dyn BitcoinEligibility>,
+    ) -> Result<(WindowStopReason, bool), WindowError> {
         let mut consumed = 0;
+        let mut any_eligible = false;
         for entry in candidate_entries
             .iter()
             .chain(self.confirmed_entries.iter().skip(confirmed_start_index))
@@ -650,38 +765,69 @@ impl PplnsWindow {
             .take(self.max_window_shares)
         {
             consumed += 1;
-            Self::add_entry_difficulty(entry, difficulty_by_key);
+            any_eligible |= Self::add_entry_difficulty(entry, difficulty_by_key, eligibility)?;
         }
 
         // Distinguish "counted a full window" from "the cache ran out": only
         // the latter depends on where eviction trimmed the back.
-        if consumed == self.max_window_shares {
+        let reason = if consumed == self.max_window_shares {
             WindowStopReason::WindowFull
         } else {
             WindowStopReason::OutOfEntries
-        }
+        };
+        Ok((reason, consumed > 0 && !any_eligible))
     }
 
-    /// Credit one share to the distribution: its miner gets the share's
-    /// scaled difficulty plus the nephew bonus for each uncle it includes,
-    /// and each uncle's miner gets the uncle weight.
-    fn add_entry_difficulty(entry: &ConfirmedEntry, difficulty_by_key: &mut [u128]) {
+    /// Credit each eligible uncle independently. Only an eligible nephew
+    /// gets its own weight and the bonus for eligible uncles.
+    fn add_entry_difficulty(
+        entry: &ConfirmedEntry,
+        difficulty_by_key: &mut [u128],
+        eligibility: Option<&dyn BitcoinEligibility>,
+    ) -> Result<bool, WindowError> {
+        let nephew_eligible = Self::eligible(entry.bitcoin_parent.as_deref(), eligibility)?;
+        let mut any_eligible = nephew_eligible;
         let mut nephew_bonus: u128 = 0;
         for uncle_entry in &entry.uncle_entries {
-            difficulty_by_key[uncle_entry.internal_key] = difficulty_by_key
-                [uncle_entry.internal_key]
-                .saturating_add(uncle_entry.difficulty.saturating_mul(UNCLE_SCALED_WEIGHT));
-            nephew_bonus = nephew_bonus
-                .saturating_add(uncle_entry.difficulty.saturating_mul(NEPHEW_SCALED_BONUS));
+            if Self::eligible(uncle_entry.bitcoin_parent.as_deref(), eligibility)? {
+                any_eligible = true;
+                difficulty_by_key[uncle_entry.internal_key] = difficulty_by_key
+                    [uncle_entry.internal_key]
+                    .saturating_add(uncle_entry.difficulty.saturating_mul(UNCLE_SCALED_WEIGHT));
+                nephew_bonus = nephew_bonus
+                    .saturating_add(uncle_entry.difficulty.saturating_mul(NEPHEW_SCALED_BONUS));
+            }
         }
 
-        difficulty_by_key[entry.internal_key] = difficulty_by_key[entry.internal_key]
-            .saturating_add(
-                entry
-                    .difficulty
-                    .saturating_mul(DIFFICULTY_SCALE)
-                    .saturating_add(nephew_bonus),
-            );
+        if nephew_eligible {
+            difficulty_by_key[entry.internal_key] = difficulty_by_key[entry.internal_key]
+                .saturating_add(
+                    entry
+                        .difficulty
+                        .saturating_mul(DIFFICULTY_SCALE)
+                        .saturating_add(nephew_bonus),
+                );
+        }
+        Ok(any_eligible)
+    }
+
+    /// An unknown share parent leaves the entire payout undecided.
+    fn eligible(
+        parent: Option<&BitcoinParent>,
+        eligibility: Option<&dyn BitcoinEligibility>,
+    ) -> Result<bool, WindowError> {
+        let Some(view) = eligibility else {
+            return Ok(true);
+        };
+        match parent {
+            Some(BitcoinParent::Genesis) => Ok(true),
+            Some(BitcoinParent::Header(hash)) => view.is_eligible(hash).ok_or_else(|| {
+                WindowError::ReadFailure(format!("Missing bitcoin ancestry for {hash}").into())
+            }),
+            None => Err(WindowError::ReadFailure(
+                "Missing share bitcoin parent".into(),
+            )),
+        }
     }
 
     /// Free address-key slots no longer referenced by any cached entry.
@@ -871,6 +1017,14 @@ impl PplnsWindow {
         let confirmed_headers =
             chain_store_handle.get_confirmed_headers_in_range(from_height, to_height)?;
 
+        if self.bitcoin_rule.is_some()
+            && !confirmed_headers
+                .iter()
+                .map(|row| row.height)
+                .eq((from_height..=to_height).rev())
+        {
+            return Err("Incomplete confirmed share history for PPLNS window".into());
+        }
         if confirmed_headers.is_empty() {
             return Ok(());
         }
@@ -889,9 +1043,12 @@ impl PplnsWindow {
         {
             let difficulty = header.get_difficulty(self.network);
             let uncle_entries = resolve_uncle_entries(&header.uncles, &uncle_lookup_table);
+            let bitcoin_parent =
+                self.cache_bitcoin_parent(&header, (height == 0).then_some(blockhash));
             let entry = self.build_confirmed_entry(
                 blockhash,
                 height,
+                bitcoin_parent,
                 header.miner_bitcoin_address,
                 difficulty,
                 uncle_entries,
@@ -932,11 +1089,37 @@ impl PplnsWindow {
         }
     }
 
+    /// Share one bitcoin parent across a run of entries. Only a confirmed
+    /// height-zero share matching the configured genesis can lack a parent.
+    fn cache_bitcoin_parent(
+        &mut self,
+        header: &ShareHeader,
+        height_zero_hash: Option<BlockHash>,
+    ) -> Option<Arc<BitcoinParent>> {
+        let rule = self.bitcoin_rule.as_mut()?;
+        let hash = header.bitcoin_header.prev_blockhash;
+        let parent = if hash != BlockHash::all_zeros() {
+            BitcoinParent::Header(hash)
+        } else if height_zero_hash == Some(rule.genesis_hash)
+            && header.bitcoin_height == 0
+            && header.block_hash() == rule.genesis_hash
+        {
+            BitcoinParent::Genesis
+        } else {
+            return None;
+        };
+        if rule.last_parent.as_deref() != Some(&parent) {
+            rule.last_parent = Some(Arc::new(parent));
+        }
+        rule.last_parent.clone()
+    }
+
     /// Build a ConfirmedEntry, resolving the miner address to an internal key.
     fn build_confirmed_entry(
         &mut self,
         blockhash: BlockHash,
         height: u32,
+        bitcoin_parent: Option<Arc<BitcoinParent>>,
         miner_address: Address,
         difficulty: u128,
         uncle_entries: Vec<UncleEntry>,
@@ -946,6 +1129,7 @@ impl PplnsWindow {
         ConfirmedEntry {
             blockhash,
             height,
+            bitcoin_parent,
             difficulty,
             uncle_entries,
             internal_key,
@@ -953,10 +1137,16 @@ impl PplnsWindow {
     }
 
     /// Build an UncleEntry, resolving the miner address to an internal key.
-    fn build_uncle_entry(&mut self, miner_address: Address, difficulty: u128) -> UncleEntry {
+    fn build_uncle_entry(
+        &mut self,
+        miner_address: Address,
+        difficulty: u128,
+        bitcoin_parent: Option<Arc<BitcoinParent>>,
+    ) -> UncleEntry {
         let internal_key = self.address_keys.key_for(miner_address);
         UncleEntry {
             internal_key,
+            bitcoin_parent,
             difficulty,
         }
     }
@@ -977,8 +1167,17 @@ impl PplnsWindow {
         let mut uncle_lookup = HashMap::with_capacity(uncle_headers.len());
         for (blockhash, header) in uncle_headers {
             let difficulty = header.get_difficulty(self.network);
-            let uncle_entry = self.build_uncle_entry(header.miner_bitcoin_address, difficulty);
+            let bitcoin_parent = self.cache_bitcoin_parent(&header, None);
+            let uncle_entry =
+                self.build_uncle_entry(header.miner_bitcoin_address, difficulty, bitcoin_parent);
             uncle_lookup.insert(blockhash, uncle_entry);
+        }
+        if self.bitcoin_rule.is_some()
+            && uncle_hashes
+                .iter()
+                .any(|hash| !uncle_lookup.contains_key(hash))
+        {
+            return Err("Incomplete uncle history for PPLNS window".into());
         }
         Ok(uncle_lookup)
     }
@@ -1009,10 +1208,7 @@ fn resolve_uncle_entries(
     let mut entries = Vec::with_capacity(uncle_hashes.len());
     for uncle_hash in uncle_hashes {
         if let Some(uncle_entry) = uncle_lookup.get(uncle_hash) {
-            entries.push(UncleEntry {
-                difficulty: uncle_entry.difficulty,
-                internal_key: uncle_entry.internal_key,
-            });
+            entries.push(uncle_entry.clone());
         } else {
             tracing::warn!("Uncle header not found for {uncle_hash}, skipping");
         }
@@ -1045,7 +1241,7 @@ impl PplnsWindow {
                     .parse::<bitcoin::Address<_>>()
                     .unwrap()
                     .assume_checked();
-                uncle_entries.push(self.build_uncle_entry(uncle_miner, uncle_difficulty));
+                uncle_entries.push(self.build_uncle_entry(uncle_miner, uncle_difficulty, None));
             }
 
             let miner_address = miner_address_string
@@ -1056,6 +1252,7 @@ impl PplnsWindow {
             let entry = self.build_confirmed_entry(
                 blockhash,
                 height,
+                None,
                 miner_address,
                 difficulty,
                 uncle_entries,
@@ -1086,9 +1283,10 @@ mockall::mock! {
             &mut self,
             chain_store_handle: &ChainStoreHandle,
         ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
-        pub fn get_distribution_from_start_hash(
+        pub fn get_distribution_for_parent(
             &mut self,
             start_hash: BlockHash,
+            paying_parent: Option<BlockHash>,
             chain_store_handle: &ChainStoreHandle,
         ) -> Result<HashMap<Address, u128>, WindowError>;
     }
@@ -1097,8 +1295,9 @@ mockall::mock! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Chain;
     use crate::shares::chain::chain_store_handle::MockChainStoreHandle;
-    use crate::shares::share_block::ShareHeader;
+    use crate::shares::share_block::{ShareBlock, ShareHeader};
     use crate::store::block_tx_metadata::{BlockMetadata, ChainMembership, Status};
     use crate::test_utils::{
         PUBKEY_2G, PUBKEY_3G, PUBKEY_4G, PUBKEY_5G, PUBKEY_G, build_test_header,
@@ -1116,9 +1315,12 @@ mod tests {
         header: &ShareHeader,
         height: u32,
     ) -> ConfirmedEntry {
+        let bitcoin_parent =
+            window.cache_bitcoin_parent(header, (height == 0).then(|| header.block_hash()));
         window.build_confirmed_entry(
             header.block_hash(),
             height,
+            bitcoin_parent,
             header.miner_bitcoin_address.clone(),
             header.get_difficulty(TEST_NETWORK),
             Vec::new(),
@@ -1132,9 +1334,12 @@ mod tests {
         height: u32,
         uncle_entries: Vec<UncleEntry>,
     ) -> ConfirmedEntry {
+        let bitcoin_parent =
+            window.cache_bitcoin_parent(header, (height == 0).then(|| header.block_hash()));
         window.build_confirmed_entry(
             header.block_hash(),
             height,
+            bitcoin_parent,
             header.miner_bitcoin_address.clone(),
             header.get_difficulty(TEST_NETWORK),
             uncle_entries,
@@ -1143,9 +1348,11 @@ mod tests {
 
     /// Create an UncleEntry from a ShareHeader for test setup.
     fn uncle_entry_from_header(window: &mut PplnsWindow, header: &ShareHeader) -> UncleEntry {
+        let bitcoin_parent = window.cache_bitcoin_parent(header, None);
         window.build_uncle_entry(
             header.miner_bitcoin_address.clone(),
             header.get_difficulty(TEST_NETWORK),
+            bitcoin_parent,
         )
     }
 
@@ -1196,6 +1403,262 @@ mod tests {
         // Reverse to newest-to-oldest
         headers.reverse();
         (headers, tip_hash)
+    }
+
+    #[test]
+    fn bitcoin_rule_activates_on_candidate_paying_height_without_backfilling() {
+        let paying_parent = BlockHash::from_byte_array([1; 32]);
+        let off_chain = BlockHash::from_byte_array([2; 32]);
+        let mut oldest = build_test_header(&BlockHash::all_zeros().to_string(), PUBKEY_G, 2);
+        oldest.bitcoin_header.prev_blockhash = paying_parent;
+        let mut confirmed = build_test_header(&oldest.block_hash().to_string(), PUBKEY_2G, 2);
+        confirmed.bitcoin_header.prev_blockhash = paying_parent;
+        confirmed.bitcoin_height = 900_000;
+        let mut candidate = build_test_header(&confirmed.block_hash().to_string(), PUBKEY_3G, 2);
+        candidate.bitcoin_header.prev_blockhash = off_chain;
+        candidate.bitcoin_height = 900_000;
+        let anchor = candidate.block_hash();
+
+        let mut view = MockBitcoinEligibility::default();
+        view.expect_is_eligible()
+            .returning(move |hash| Some(*hash == paying_parent));
+        let mut ancestry = MockBitcoinAncestry::default();
+        ancestry
+            .expect_eligible_parents()
+            .withf(move |parent| *parent == paying_parent)
+            .times(1)
+            .return_once(move |_| Ok(Arc::new(view)));
+        let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 1, 2);
+        window.set_bitcoin_ancestry(3, oldest.block_hash(), Arc::new(ancestry));
+        let oldest_entry = entry_from_header(&mut window, &oldest, 0);
+        let confirmed_entry = entry_from_header(&mut window, &confirmed, 1);
+        window.confirmed_entries.push_front(oldest_entry);
+        window.confirmed_entries.push_front(confirmed_entry);
+        let mut store = MockChainStoreHandle::default();
+        store
+            .expect_get_share_header()
+            .withf(move |hash| *hash == anchor)
+            .returning(move |_| Ok(candidate.clone()));
+
+        let before = window
+            .get_distribution_from_start_hash(confirmed.block_hash(), &store)
+            .unwrap();
+        assert_eq!(before.len(), 2);
+        assert!(matches!(
+            window.get_distribution_from_start_hash(anchor, &store),
+            Err(WindowError::ReadFailure(_))
+        ));
+        let after = window
+            .get_distribution_for_parent(anchor, Some(paying_parent), &store)
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(
+            after[&confirmed.miner_bitcoin_address],
+            confirmed.get_difficulty(TEST_NETWORK) * DIFFICULTY_SCALE
+        );
+    }
+
+    #[test]
+    fn bitcoin_rule_evaluates_both_uncle_and_nephew_on_each_paying_chain() {
+        let first = BlockHash::from_byte_array([1; 32]);
+        let second = BlockHash::from_byte_array([2; 32]);
+        let mut uncle = build_test_header(&BlockHash::all_zeros().to_string(), PUBKEY_G, 2);
+        uncle.bitcoin_header.prev_blockhash = first;
+        let mut nephew = build_test_header_with_uncles(
+            &BlockHash::all_zeros().to_string(),
+            PUBKEY_2G,
+            2,
+            vec![uncle.block_hash()],
+        );
+        nephew.bitcoin_header.prev_blockhash = second;
+        let anchor = nephew.block_hash();
+        let mut ancestry = MockBitcoinAncestry::default();
+        ancestry
+            .expect_eligible_parents()
+            .times(2)
+            .returning(|paying| {
+                let mut view = MockBitcoinEligibility::default();
+                view.expect_is_eligible()
+                    .returning(move |hash| Some(*hash == paying));
+                Ok(Arc::new(view))
+            });
+        let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 1, 1);
+        window.set_bitcoin_ancestry(1, BlockHash::all_zeros(), Arc::new(ancestry));
+        let uncle_entry = uncle_entry_from_header(&mut window, &uncle);
+        let entry = entry_from_header_with_uncles(&mut window, &nephew, 1, vec![uncle_entry]);
+        window.confirmed_entries.push_front(entry);
+        let store = MockChainStoreHandle::default();
+
+        let uncle_only = window
+            .get_distribution_for_parent(anchor, Some(first), &store)
+            .unwrap();
+        assert_eq!(uncle_only.len(), 1);
+        assert_eq!(
+            uncle_only[&uncle.miner_bitcoin_address],
+            uncle.get_difficulty(TEST_NETWORK) * UNCLE_SCALED_WEIGHT
+        );
+        let nephew_only = window
+            .get_distribution_for_parent(anchor, Some(second), &store)
+            .unwrap();
+        assert_eq!(nephew_only.len(), 1);
+        assert_eq!(
+            nephew_only[&nephew.miner_bitcoin_address],
+            nephew.get_difficulty(TEST_NETWORK) * DIFFICULTY_SCALE
+        );
+    }
+
+    #[test]
+    fn bitcoin_rule_retries_unknown_uncle_at_same_paying_parent_and_pays_once() {
+        let paying_parent = BlockHash::from_byte_array([1; 32]);
+        let late_parent = BlockHash::from_byte_array([2; 32]);
+        let mut uncle = build_test_header(&BlockHash::all_zeros().to_string(), PUBKEY_G, 2);
+        uncle.bitcoin_header.prev_blockhash = late_parent;
+        let mut nephew = build_test_header_with_uncles(
+            &BlockHash::all_zeros().to_string(),
+            PUBKEY_G,
+            2,
+            vec![uncle.block_hash()],
+        );
+        nephew.bitcoin_header.prev_blockhash = paying_parent;
+        let anchor = nephew.block_hash();
+        let mut incomplete = MockBitcoinEligibility::default();
+        incomplete
+            .expect_is_eligible()
+            .returning(move |hash| (*hash == paying_parent).then_some(true));
+        let mut complete = MockBitcoinEligibility::default();
+        complete.expect_is_eligible().returning(|_| Some(true));
+        let mut ancestry = MockBitcoinAncestry::default();
+        ancestry
+            .expect_eligible_parents()
+            .times(1)
+            .return_once(move |_| Ok(Arc::new(incomplete)));
+        ancestry
+            .expect_eligible_parents()
+            .times(1)
+            .return_once(move |_| Ok(Arc::new(complete)));
+        let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 1, 1);
+        window.set_bitcoin_ancestry(1, BlockHash::all_zeros(), Arc::new(ancestry));
+        let mut store = MockChainStoreHandle::default();
+        let row = ConfirmedHeaderResult {
+            height: 1,
+            blockhash: anchor,
+            header: nephew.clone(),
+        };
+        store
+            .expect_get_confirmed_headers_in_range()
+            .return_once(move |_, _| Ok(vec![row]));
+        let uncle_weight = uncle.get_difficulty(TEST_NETWORK);
+        store
+            .expect_get_share_headers()
+            .return_once(move |_| Ok(vec![(uncle.block_hash(), uncle)]));
+        window.load_range(&store, 1, 1).unwrap();
+
+        let missing = window.get_distribution_for_parent(anchor, Some(paying_parent), &store);
+        assert!(matches!(missing, Err(WindowError::ReadFailure(_))));
+        let refreshed = window
+            .get_distribution_for_parent(anchor, Some(paying_parent), &store)
+            .unwrap();
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(
+            refreshed[&nephew.miner_bitcoin_address],
+            (nephew.get_difficulty(TEST_NETWORK) + uncle_weight) * DIFFICULTY_SCALE
+        );
+    }
+
+    #[test]
+    fn bitcoin_rule_incomplete_window_cannot_prove_all_work_ineligible() {
+        let paying_parent = BlockHash::from_byte_array([1; 32]);
+        let mut share = build_test_header(&BlockHash::all_zeros().to_string(), PUBKEY_G, 2);
+        share.bitcoin_header.prev_blockhash = BlockHash::from_byte_array([2; 32]);
+        let mut view = MockBitcoinEligibility::default();
+        view.expect_is_eligible().returning(|_| Some(false));
+        let mut ancestry = MockBitcoinAncestry::default();
+        ancestry
+            .expect_eligible_parents()
+            .return_once(move |_| Ok(Arc::new(view)));
+        let mut window = PplnsWindow::new_with_window_sizes(TEST_NETWORK, 1, 2);
+        window.set_bitcoin_ancestry(1, BlockHash::all_zeros(), Arc::new(ancestry));
+        let entry = entry_from_header(&mut window, &share, 7);
+        window.confirmed_entries.push_front(entry);
+
+        let result = window.get_distribution_for_parent(
+            share.block_hash(),
+            Some(paying_parent),
+            &MockChainStoreHandle::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(WindowError::InsufficientEntries { .. })
+        ));
+    }
+
+    #[test]
+    fn bitcoin_rule_only_exempts_the_configured_zero_height_genesis() {
+        let paying_parent = BlockHash::from_byte_array([1; 32]);
+        let genesis = ShareBlock::build_genesis_for_network(Chain::Signet)
+            .unwrap()
+            .header;
+        let mut ancestry = MockBitcoinAncestry::default();
+        ancestry
+            .expect_eligible_parents()
+            .times(2)
+            .returning(|_| Ok(Arc::new(MockBitcoinEligibility::default())));
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        window.set_bitcoin_ancestry(1, genesis.block_hash(), Arc::new(ancestry));
+        let entry = entry_from_header(&mut window, &genesis, 0);
+        window.confirmed_entries.push_front(entry);
+        let store = MockChainStoreHandle::default();
+
+        let result = window
+            .get_distribution_for_parent(genesis.block_hash(), Some(paying_parent), &store)
+            .unwrap();
+        assert_eq!(
+            result[&genesis.miner_bitcoin_address],
+            genesis.get_difficulty(TEST_NETWORK) * DIFFICULTY_SCALE
+        );
+        window.invalidate();
+        let mut other = genesis;
+        other.bitcoin_header.nonce = other.bitcoin_header.nonce.wrapping_add(1);
+        let entry = entry_from_header(&mut window, &other, 0);
+        window.confirmed_entries.push_front(entry);
+        let result =
+            window.get_distribution_for_parent(other.block_hash(), Some(paying_parent), &store);
+        assert!(matches!(result, Err(WindowError::ReadFailure(_))));
+    }
+
+    #[test]
+    fn bitcoin_rule_refuses_incomplete_confirmed_and_uncle_history_before_caching() {
+        let mut window = PplnsWindow::new(TEST_NETWORK);
+        window.set_bitcoin_ancestry(
+            1,
+            BlockHash::all_zeros(),
+            Arc::new(MockBitcoinAncestry::default()),
+        );
+        let uncle = BlockHash::from_byte_array([1; 32]);
+        let header = build_test_header_with_uncles(
+            &BlockHash::all_zeros().to_string(),
+            PUBKEY_G,
+            2,
+            vec![uncle],
+        );
+        let row = ConfirmedHeaderResult {
+            height: 1,
+            blockhash: header.block_hash(),
+            header,
+        };
+        let mut store = MockChainStoreHandle::default();
+        store
+            .expect_get_confirmed_headers_in_range()
+            .returning(move |_, _| Ok(vec![row.clone()]));
+        store
+            .expect_get_share_headers()
+            .times(1)
+            .returning(|_| Ok(Vec::new()));
+
+        assert!(window.load_range(&store, 0, 1).is_err());
+        assert!(window.is_empty());
+        assert!(window.load_range(&store, 1, 1).is_err());
+        assert!(window.is_empty());
     }
 
     #[test]
@@ -1514,6 +1977,7 @@ mod tests {
             let entry = window.build_confirmed_entry(
                 BlockHash::all_zeros(),
                 index as u32 + 2,
+                None,
                 padding_address.clone(),
                 1u128,
                 Vec::new(),

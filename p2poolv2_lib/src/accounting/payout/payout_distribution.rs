@@ -22,20 +22,40 @@ use std::error::Error;
 /// chain data.
 #[cfg_attr(test, mockall::automock)]
 pub trait PayoutDistribution {
-    /// Fill distribution according to the the Payout mechanism.  The
-    /// donation and fees amount have already been filled by the trait
-    /// common implementation of get_outpoint_distribution
+    /// Fill the remaining payout after donation and fee cuts. The share
+    /// chain payout also needs the template's bitcoin parent at activation.
     #[allow(clippy::too_many_arguments)]
     fn fill_distribution_from_shares(
         &mut self,
         distribution: &mut Vec<OutputPair>,
         chain_store_handle: &ChainStoreHandle,
         anchor: BlockHash,
+        paying_parent: Option<BlockHash>,
         bitcoin_difficulty: u128,
         total_amount: bitcoin::Amount,
         remaining_total_amount: Amount,
         bootstrap_address: Address,
     ) -> Result<(), Box<dyn Error + Send + Sync>>;
+
+    /// Generate a legacy payout without a bitcoin parent. An active
+    /// bitcoin ancestry rule requires `get_output_distribution_for_parent`.
+    fn get_output_distribution(
+        &mut self,
+        chain_store_handle: &ChainStoreHandle,
+        anchor: BlockHash,
+        bitcoin_difficulty: u128,
+        total_amount: bitcoin::Amount,
+        config: &StratumConfig<crate::config::Parsed>,
+    ) -> Result<Vec<OutputPair>, Box<dyn Error + Send + Sync>> {
+        self.get_output_distribution_for_parent(
+            chain_store_handle,
+            anchor,
+            None,
+            bitcoin_difficulty,
+            total_amount,
+            config,
+        )
+    }
 
     /// Generate output distribution based on PPLNS shares weighted by difficulty.
     ///
@@ -45,6 +65,7 @@ pub trait PayoutDistribution {
     ///   passes the same tip it commits as `prev_share_blockhash`, so the
     ///   window it pays matches the one the validator reconstructs from
     ///   that prev, closing the read-tip-vs-payout-tip race.
+    /// * `paying_parent` - Bitcoin parent from this job's block template.
     /// * `bitcoin_difficulty` - Difficulty of the bitcoin block being paid for.
     ///   Only Hydrapool's time-window PPLNS uses it, as its window target; the
     ///   share chain window is `PPLNS_WINDOW_SHARES` mature shares and
@@ -53,10 +74,11 @@ pub trait PayoutDistribution {
     ///
     /// # Returns
     /// Vector of OutputPair containing addresses and their proportional amounts
-    fn get_output_distribution(
+    fn get_output_distribution_for_parent(
         &mut self,
         chain_store_handle: &ChainStoreHandle,
         anchor: BlockHash,
+        paying_parent: Option<BlockHash>,
         bitcoin_difficulty: u128,
         total_amount: bitcoin::Amount,
         config: &StratumConfig<crate::config::Parsed>,
@@ -80,6 +102,7 @@ pub trait PayoutDistribution {
             &mut distribution,
             chain_store_handle,
             anchor,
+            paying_parent,
             bitcoin_difficulty,
             total_amount,
             remaining_total_amount,

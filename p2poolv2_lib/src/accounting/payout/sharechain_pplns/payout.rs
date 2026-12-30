@@ -61,7 +61,7 @@ impl Payout {
     /// Return a shared reference to the underlying PplnsWindow.
     ///
     /// Used to pass the same window to the validation worker so it
-    /// can call get_distribution_from_start_hash under a read lock.
+    /// can resolve the same payout under a write lock.
     pub fn shared_pplns_window(&self) -> Arc<RwLock<PplnsWindow>> {
         Arc::clone(&self.pplns_window)
     }
@@ -72,26 +72,26 @@ impl PayoutDistribution for Payout {
     ///
     /// The window is `PPLNS_WINDOW_SHARES` shares below the ones not yet
     /// mature for the paying share, so the bitcoin difficulty plays no part.
-    /// An empty window is an error.
+    /// Empty windows and unresolved or wholly ineligible payouts are errors.
     fn fill_distribution_from_shares(
         &mut self,
         distribution: &mut Vec<OutputPair>,
         chain_store_handle: &ChainStoreHandle,
         anchor: BlockHash,
+        paying_parent: Option<BlockHash>,
         _bitcoin_difficulty: u128,
         _total_amount: bitcoin::Amount,
         remaining_total_amount: Amount,
         _bootstrap_address: Address,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        if remaining_total_amount == Amount::ZERO {
-            return Ok(());
-        }
-
         // expect will stop start_notify task in main
         let mut window = self
             .pplns_window
             .write()
             .expect("PPLNS window lock poisoned on write");
+        if remaining_total_amount == Amount::ZERO && !window.has_bitcoin_ancestry() {
+            return Ok(());
+        }
         window.update(chain_store_handle)?;
 
         if window.is_empty() {
@@ -102,7 +102,7 @@ impl PayoutDistribution for Payout {
         }
 
         let address_difficulty_map =
-            window.get_distribution_from_start_hash(anchor, chain_store_handle)?;
+            window.get_distribution_for_parent(anchor, paying_parent, chain_store_handle)?;
 
         append_proportional_distribution(
             &address_difficulty_map,
@@ -118,7 +118,8 @@ impl PayoutDistribution for Payout {
 mod tests {
     use super::*;
     use crate::accounting::payout::sharechain_pplns::pplns_window::{
-        DIFFICULTY_SCALE, NEPHEW_SCALED_BONUS, UNCLE_SCALED_WEIGHT,
+        DIFFICULTY_SCALE, MockBitcoinAncestry, MockBitcoinEligibility, NEPHEW_SCALED_BONUS,
+        UNCLE_SCALED_WEIGHT, WindowError,
     };
     use crate::shares::chain::chain_store_handle::ConfirmedHeaderResult;
     use crate::shares::chain::chain_store_handle::MockChainStoreHandle;
@@ -167,6 +168,115 @@ mod tests {
             error.to_string().contains("no confirmed entries"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn job_uses_the_template_chain_and_never_falls_back_to_bootstrap() {
+        let paying_parent = BlockHash::from_byte_array([1; 32]);
+        let unrelated = BlockHash::from_byte_array([2; 32]);
+        let mut header = build_test_header(&BlockHash::all_zeros().to_string(), PUBKEY_G, 2);
+        header.bitcoin_header.prev_blockhash = paying_parent;
+        let anchor = header.block_hash();
+        let miner = header.miner_bitcoin_address.clone();
+        let mut store = MockChainStoreHandle::default();
+        store.expect_get_chain_tip().returning(move || Ok(anchor));
+        store.expect_get_block_metadata().return_once(|_| {
+            Ok(BlockMetadata {
+                expected_height: Some(0),
+                chain_work: Work::from_le_bytes([0u8; 32]),
+                status: Status::BlockValid,
+                chain: ChainMembership::Confirmed,
+            })
+        });
+        store
+            .expect_get_confirmed_headers_in_range()
+            .times(1)
+            .return_once(move |_, _| {
+                Ok(vec![ConfirmedHeaderResult {
+                    height: 0,
+                    blockhash: anchor,
+                    header,
+                }])
+            });
+
+        let mut ancestry = MockBitcoinAncestry::default();
+        ancestry
+            .expect_eligible_parents()
+            .times(1)
+            .return_once(|_| Err("paying bitcoin parent missing".into()));
+        ancestry
+            .expect_eligible_parents()
+            .times(3)
+            .returning(|paying| {
+                let mut view = MockBitcoinEligibility::default();
+                view.expect_is_eligible()
+                    .returning(move |hash| Some(*hash == paying));
+                Ok(Arc::new(view))
+            });
+        let mut payout = Payout::new(bitcoin::Network::Signet);
+        payout
+            .shared_pplns_window()
+            .write()
+            .unwrap()
+            .set_bitcoin_ancestry(1, anchor, Arc::new(ancestry));
+        let config = make_test_config();
+        let total = Amount::from_sat(100_000_000);
+
+        let missing = payout
+            .get_output_distribution_for_parent(
+                &store,
+                anchor,
+                Some(unrelated),
+                1000,
+                total,
+                &config,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            missing.downcast_ref::<WindowError>(),
+            Some(WindowError::ReadFailure(_))
+        ));
+        let empty = payout
+            .get_output_distribution_for_parent(
+                &store,
+                anchor,
+                Some(unrelated),
+                1000,
+                total,
+                &config,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            empty.downcast_ref::<WindowError>(),
+            Some(WindowError::NoEligibleShares)
+        ));
+        let zero = payout
+            .get_output_distribution_for_parent(
+                &store,
+                anchor,
+                Some(unrelated),
+                1000,
+                Amount::ZERO,
+                &config,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            zero.downcast_ref::<WindowError>(),
+            Some(WindowError::NoEligibleShares)
+        ));
+        let paid = payout
+            .get_output_distribution_for_parent(
+                &store,
+                anchor,
+                Some(paying_parent),
+                1000,
+                total,
+                &config,
+            )
+            .unwrap();
+        assert_eq!(paid.len(), 1);
+        assert_eq!(paid[0].address, miner);
+        assert_eq!(paid[0].amount, total);
     }
 
     #[test]

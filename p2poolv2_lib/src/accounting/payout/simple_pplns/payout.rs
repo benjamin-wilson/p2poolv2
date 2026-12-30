@@ -38,6 +38,7 @@ impl PayoutDistribution for Payout {
         // Time-window PPLNS is not anchored on a share; it queries by
         // timestamp, so the share-chain anchor does not apply here.
         _anchor: BlockHash,
+        _paying_parent: Option<BlockHash>,
         bitcoin_difficulty: u128,
         total_amount: bitcoin::Amount,
         remaining_total_amount: Amount,
