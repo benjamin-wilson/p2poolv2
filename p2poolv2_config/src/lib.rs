@@ -737,6 +737,10 @@ pub struct ForksConfig {
     /// number of miner outputs, paid by the raffled tail split.
     #[serde(default)]
     pub capped_coinbase_height: Option<u32>,
+    /// First paying share subject to the Bitcoin ancestry rule. Setting
+    /// this also selects the matching private peer network at startup.
+    #[serde(default)]
+    pub bitcoin_ancestry_height: Option<u32>,
 }
 
 #[allow(dead_code)]
@@ -1224,13 +1228,14 @@ mod tests {
         let config = Config::load("../config.sample.toml").unwrap();
         assert_eq!(config.forks, ForksConfig::default());
         assert_eq!(config.forks.capped_coinbase_height, None);
+        assert_eq!(config.forks.bitcoin_ancestry_height, None);
     }
 
     #[test]
     fn forks_section_values_are_parsed() {
         let forks: ForksConfig = config::Config::builder()
             .add_source(config::File::from_str(
-                "capped_coinbase_height = 1234\n",
+                "capped_coinbase_height = 1234\nbitcoin_ancestry_height = 81\n",
                 config::FileFormat::Toml,
             ))
             .build()
@@ -1238,6 +1243,7 @@ mod tests {
             .try_deserialize()
             .unwrap();
         assert_eq!(forks.capped_coinbase_height, Some(1234));
+        assert_eq!(forks.bitcoin_ancestry_height, Some(81));
     }
 
     #[test]

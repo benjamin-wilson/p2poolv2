@@ -7,5 +7,6 @@
 use super::ForkSchedule;
 
 pub(super) const SCHEDULE: ForkSchedule = ForkSchedule {
+    bitcoin_ancestry_height: None,
     capped_coinbase_height: Some(0),
 };

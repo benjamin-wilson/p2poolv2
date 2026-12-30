@@ -34,6 +34,8 @@ pub enum Fork {
     /// use the raffled tail split: the largest miners are paid exactly and
     /// the remaining outputs are raffled among the other miners.
     CappedCoinbase,
+    /// Pay work on or one Bitcoin block off the paying share's ancestry.
+    BitcoinAncestry,
 }
 
 impl Fork {
@@ -41,6 +43,7 @@ impl Fork {
     pub const fn as_str(self) -> &'static str {
         match self {
             Fork::CappedCoinbase => "capped_coinbase",
+            Fork::BitcoinAncestry => "bitcoin_ancestry",
         }
     }
 }
@@ -59,6 +62,7 @@ impl fmt::Display for Fork {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForkSchedule {
     capped_coinbase_height: Option<u32>,
+    bitcoin_ancestry_height: Option<u32>,
 }
 
 impl ForkSchedule {
@@ -67,6 +71,7 @@ impl ForkSchedule {
     pub const fn new(capped_coinbase_height: Option<u32>) -> Self {
         Self {
             capped_coinbase_height,
+            bitcoin_ancestry_height: None,
         }
     }
 
@@ -89,6 +94,9 @@ impl ForkSchedule {
             capped_coinbase_height: overrides
                 .capped_coinbase_height
                 .or(self.capped_coinbase_height),
+            bitcoin_ancestry_height: overrides
+                .bitcoin_ancestry_height
+                .or(self.bitcoin_ancestry_height),
         }
     }
 
@@ -96,6 +104,7 @@ impl ForkSchedule {
     pub const fn activation_height(&self, fork: Fork) -> Option<u32> {
         match fork {
             Fork::CappedCoinbase => self.capped_coinbase_height,
+            Fork::BitcoinAncestry => self.bitcoin_ancestry_height,
         }
     }
 
@@ -116,9 +125,11 @@ pub fn build_fork_schedule(chain: Chain, overrides: &ForksConfig) -> ForkSchedul
     let defaults = ForkSchedule::for_chain(chain);
     let schedule = defaults.with_overrides(overrides);
     warn_if_overridden(chain, Fork::CappedCoinbase, &defaults, &schedule);
+    warn_if_overridden(chain, Fork::BitcoinAncestry, &defaults, &schedule);
     info!(
-        "Fork schedule for {chain}: {}",
-        describe_activation(Fork::CappedCoinbase, &schedule)
+        "Fork schedule for {chain}: {}, {}",
+        describe_activation(Fork::CappedCoinbase, &schedule),
+        describe_activation(Fork::BitcoinAncestry, &schedule)
     );
     schedule
 }
@@ -214,6 +225,7 @@ mod tests {
     #[test]
     fn test_override_replaces_default_height() {
         let overrides = ForksConfig {
+            bitcoin_ancestry_height: None,
             capped_coinbase_height: Some(250),
         };
         let schedule = build_fork_schedule(Chain::Testnet5, &overrides);
@@ -223,10 +235,53 @@ mod tests {
     #[test]
     fn test_override_schedules_fork_the_network_left_unscheduled() {
         let overrides = ForksConfig {
+            bitcoin_ancestry_height: None,
             capped_coinbase_height: Some(10),
         };
         let schedule = build_fork_schedule(Chain::Main, &overrides);
         assert_eq!(schedule.activation_height(Fork::CappedCoinbase), Some(10));
+    }
+
+    #[test]
+    fn bitcoin_ancestry_is_unscheduled_on_every_network() {
+        let fork = Fork::BitcoinAncestry;
+        assert_eq!(
+            ForkSchedule::for_chain(Chain::Main).activation_height(fork),
+            None
+        );
+        assert_eq!(
+            ForkSchedule::for_chain(Chain::Testnet3).activation_height(fork),
+            None
+        );
+        assert_eq!(
+            ForkSchedule::for_chain(Chain::Testnet4).activation_height(fork),
+            None
+        );
+        assert_eq!(
+            ForkSchedule::for_chain(Chain::Testnet5).activation_height(fork),
+            None
+        );
+        assert_eq!(
+            ForkSchedule::for_chain(Chain::Signet).activation_height(fork),
+            None
+        );
+        assert_eq!(
+            ForkSchedule::for_chain(Chain::Regtest).activation_height(fork),
+            None
+        );
+    }
+
+    #[test]
+    fn ancestry_height_only_changes_its_own_rule() {
+        let overrides = ForksConfig {
+            bitcoin_ancestry_height: Some(81),
+            ..ForksConfig::default()
+        };
+        let schedule = build_fork_schedule(Chain::Regtest, &overrides);
+        assert!(!schedule.is_active(Fork::BitcoinAncestry, 80));
+        assert!(schedule.is_active(Fork::BitcoinAncestry, 81));
+        assert!(schedule.is_active(Fork::BitcoinAncestry, 82));
+        assert_eq!(schedule.activation_height(Fork::CappedCoinbase), Some(0));
     }
 
     #[test]
