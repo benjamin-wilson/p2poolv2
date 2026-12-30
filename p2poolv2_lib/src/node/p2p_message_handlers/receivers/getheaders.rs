@@ -38,7 +38,7 @@ pub async fn handle_getheaders<C: Send + Sync>(
             &request.stop,
             MAX_HEADERS_IN_RESPONSE,
         )?,
-        ProtocolVersion::V1_1 => chain_store_handle.get_headers_after(
+        ProtocolVersion::V1_1 | ProtocolVersion::V1_2 => chain_store_handle.get_headers_after(
             &request.locator,
             request.resume_after,
             &request.stop,

@@ -10,6 +10,8 @@
 
 mod core;
 mod index;
+mod relay;
+pub(crate) use relay::MAX_CARRIED_HEADERS;
 pub mod rules;
 #[cfg(test)]
 mod tests;

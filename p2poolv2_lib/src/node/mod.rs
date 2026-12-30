@@ -21,6 +21,8 @@ pub mod messages;
 pub mod p2p_message_handlers;
 
 use crate::accounting::payout::simple_pplns::SimplePplnsShare;
+use crate::config::PoolMode;
+use crate::forks::{Fork, ForkSchedule};
 use crate::monitoring_events::{MonitoringEvent, MonitoringEventSender, PeerResponse, PeerStatus};
 use crate::node::messages::Message;
 use crate::node::p2p_health::P2pHealth;
@@ -38,7 +40,7 @@ use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::chain::chain_store_handle::ChainStoreHandle;
 use crate::shares::share_block::ShareBlock;
 use crate::shares::validation::ShareValidator;
-use behaviour::request_response::network_prologue;
+use behaviour::request_response::{network_prologue, scoped_name};
 use behaviour::{P2PoolBehaviour, P2PoolBehaviourEvent};
 use libp2p::PeerId;
 use libp2p::SwarmBuilder;
@@ -214,15 +216,33 @@ impl Node {
 
         let genesis_hash =
             ShareBlock::build_genesis_for_network(config.stratum.chain)?.block_hash();
-        let network_protocol = network_prologue(config.stratum.chain, genesis_hash);
-
-        let behavior = match P2PoolBehaviour::new(&id_keys, &config, genesis_hash) {
-            Ok(behavior) => behavior,
-            Err(err) => {
-                error!("Failed to create P2PoolBehaviour: {}", err);
-                std::process::exit(1);
+        let schedule = ForkSchedule::for_chain(config.stratum.chain).with_overrides(&config.forks);
+        let ancestry = if config.stratum.mode == PoolMode::P2poolv2
+            && let Some(height) = schedule.activation_height(Fork::BitcoinAncestry)
+        {
+            let chain = chain_store_handle
+                .bitcoin_chain()
+                .ok_or("Missing Bitcoin ancestry service for scheduled fork")?;
+            if chain.activation_height() != height {
+                return Err("Bitcoin ancestry service uses a different activation height".into());
             }
+            Some(chain)
+        } else {
+            None
         };
+        let network_protocol = scoped_name(
+            network_prologue(config.stratum.chain, genesis_hash),
+            ancestry.as_ref().map(|chain| chain.activation_height()),
+        );
+
+        let behavior =
+            match P2PoolBehaviour::with_ancestry(&id_keys, &config, genesis_hash, ancestry) {
+                Ok(behavior) => behavior,
+                Err(err) => {
+                    error!("Failed to create P2PoolBehaviour: {}", err);
+                    std::process::exit(1);
+                }
+            };
 
         let dial_timeout_secs = config.network.dial_timeout_secs;
 

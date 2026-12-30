@@ -8,9 +8,15 @@ use libp2p::futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::request_response::{Codec, OutboundFailure};
 use std::io;
 
+use crate::bitcoin_chain::{AncestryError, BitcoinChain, MAX_CARRIED_HEADERS};
 use crate::config::Chain;
 use crate::node::messages::{MAX_P2P_MESSAGE_SIZE, Message, RawMessage};
+use crate::shares::share_block::ShareHeader;
 use bitcoin::BlockHash;
+use bitcoin::block::Header;
+use bitcoin::consensus::Decodable;
+use std::slice;
+use std::sync::Arc;
 
 /// Hex characters of the share chain genesis hash carried in the protocol
 /// string. Eight is ample: this separates share chains that were never meant
@@ -47,6 +53,8 @@ pub enum ProtocolVersion {
     /// Header responses serve every block at a height and page with a resume
     /// point inside a height.
     V1_1,
+    /// Bitcoin ancestry proof trailer for full shares and header pages.
+    V1_2,
 }
 
 impl ProtocolVersion {
@@ -55,6 +63,7 @@ impl ProtocolVersion {
         match self {
             ProtocolVersion::V1_0 => "1.0.0",
             ProtocolVersion::V1_1 => "1.1.0",
+            ProtocolVersion::V1_2 => "1.2.0",
         }
     }
 }
@@ -88,6 +97,15 @@ pub fn network_prologue(chain: Chain, genesis_hash: BlockHash) -> String {
         chain.as_str(),
         genesis_tag(genesis_hash)
     )
+}
+
+/// The activation is part of the negotiated network even before the first
+/// affected share. Legacy defaults keep the original identifier byte-for-byte.
+pub(crate) fn scoped_name(name: String, activation: Option<u32>) -> String {
+    match activation {
+        None => name,
+        Some(height) => format!("{name}/bitcoin-ancestry/{height}"),
+    }
 }
 
 /// Build the request-response protocol string for a chain, share chain and
@@ -144,6 +162,11 @@ impl P2PoolRequestResponseProtocol {
         }
     }
 
+    pub(crate) fn scoped(mut self, activation: Option<u32>) -> Self {
+        self.name = scoped_name(self.name, activation);
+        self
+    }
+
     /// Version this protocol negotiates.
     pub fn version(&self) -> ProtocolVersion {
         self.version
@@ -157,10 +180,88 @@ impl AsRef<str> for P2PoolRequestResponseProtocol {
 }
 
 // Consensus codec implementation using RawMessage for request-response protocols
-#[derive(Clone)]
-pub struct ConsensusCodec;
+#[derive(Clone, Default)]
+pub struct ConsensusCodec {
+    ancestry: Option<Arc<BitcoinChain>>,
+}
+
+/// Resume from the last complete share when the proof budget cut a page short.
+const MORE_HEADERS: u8 = 0x80;
+
+/// Only the two share-bearing messages have the trailer. Its count is a
+/// single byte. Bound the count and exact byte length before allocating.
+fn carried_headers(mut input: &[u8]) -> io::Result<(bool, Vec<Header>)> {
+    let flags = u8::consensus_decode(&mut input).map_err(invalid_data)?;
+    let count = usize::from(flags & !MORE_HEADERS);
+    if count > MAX_CARRIED_HEADERS || input.len() != count * Header::SIZE {
+        return Err(invalid_data("invalid carried Bitcoin header count"));
+    }
+    let headers = (0..count)
+        .map(|_| Header::consensus_decode(&mut input).map_err(invalid_data))
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok((flags & MORE_HEADERS != 0, headers))
+}
+
+fn share_headers(message: &Message) -> Option<&[ShareHeader]> {
+    match message {
+        Message::ShareBlock(block) => Some(slice::from_ref(&block.header)),
+        Message::ShareHeaders(batch) => Some(batch.headers()),
+        _ => None,
+    }
+}
+
+fn invalid_data(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+/// The trailer is inside the existing checksum and frame size limit, but
+/// outside the canonical share encoding and the stored share hash.
+fn ancestry_frame(chain: &BitcoinChain, mut message: Message) -> io::Result<Vec<u8>> {
+    let shares = share_headers(&message).ok_or_else(|| invalid_data("expected a share message"))?;
+    let proof = chain
+        .proof_for(shares, matches!(message, Message::ShareHeaders(_)))
+        .map_err(invalid_data)?;
+    let mut flags = u8::try_from(proof.headers.len()).map_err(invalid_data)?;
+    if proof.share_count < shares.len() {
+        let Message::ShareHeaders(batch) = &mut message else {
+            return Err(invalid_data("incomplete single-share proof"));
+        };
+        batch.keep_prefix(proof.share_count);
+        flags |= MORE_HEADERS;
+    }
+    let mut bytes = vec![0; 8];
+    message
+        .consensus_encode_with_version(ProtocolVersion::V1_2, &mut bytes)
+        .map_err(invalid_data)?;
+    bytes.push(flags);
+    for header in proof.headers {
+        header.consensus_encode(&mut bytes).map_err(invalid_data)?;
+    }
+    let payload = &bytes[8..];
+    if payload.len() > MAX_P2P_MESSAGE_SIZE {
+        return Err(invalid_data(
+            "Bitcoin ancestry payload exceeds maximum size",
+        ));
+    }
+    let length = u32::try_from(payload.len()).map_err(invalid_data)?;
+    let checksum = sha256d::Hash::hash(payload);
+    bytes[..4].copy_from_slice(&length.to_le_bytes());
+    bytes[4..8].copy_from_slice(&checksum[..4]);
+    Ok(bytes)
+}
 
 impl ConsensusCodec {
+    pub(crate) fn new(ancestry: Option<Arc<BitcoinChain>>) -> Self {
+        Self { ancestry }
+    }
+
+    fn check_version(&self, version: ProtocolVersion) -> io::Result<()> {
+        if self.ancestry.is_some() != (version == ProtocolVersion::V1_2) {
+            return Err(invalid_data("inconsistent Bitcoin ancestry protocol"));
+        }
+        Ok(())
+    }
+
     /// Read one framed message, decoding the payload in the layout of the
     /// stream's protocol `version`. A payload with bytes left over after the
     /// message is rejected as `InvalidData`, so each message has exactly one
@@ -169,6 +270,7 @@ impl ConsensusCodec {
     where
         T: AsyncRead + Unpin + Send,
     {
+        self.check_version(version)?;
         // Read header: payload_len (4) + checksum (4) = 8 bytes
         let mut header_bytes = [0u8; 8];
         io.read_exact(&mut header_bytes).await?;
@@ -212,8 +314,32 @@ impl ConsensusCodec {
         }
 
         let mut payload = &payload_bytes[..];
-        let message = Message::consensus_decode_with_version(version, &mut payload)
+        let mut message = Message::consensus_decode_with_version(version, &mut payload)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        if version == ProtocolVersion::V1_2
+            && let Some(shares) = share_headers(&message)
+        {
+            let ancestry = self
+                .ancestry
+                .as_ref()
+                .ok_or_else(|| invalid_data("Bitcoin ancestry unavailable"))?;
+            let (continues, headers) = carried_headers(payload)?;
+            if continues && !matches!(&message, Message::ShareHeaders(batch) if !batch.is_empty()) {
+                return Err(invalid_data("unexpected Bitcoin proof continuation"));
+            }
+            let count = match ancestry.receive_proof(shares, &headers).await {
+                Ok(count) => count,
+                // A block can announce a lost parent. Let the arrival gates
+                // request that header without buffering the unplaced block.
+                Err(AncestryError::Unknown(_)) if matches!(message, Message::ShareBlock(_)) => 0,
+                Err(error) => return Err(invalid_data(error)),
+            };
+            if let Message::ShareHeaders(batch) = &mut message {
+                batch.continues = continues && count == batch.len();
+                batch.keep_prefix(count);
+            }
+            return Ok(message);
+        }
         if !payload.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -235,6 +361,17 @@ impl ConsensusCodec {
     where
         T: AsyncWrite + Unpin + Send,
     {
+        self.check_version(version)?;
+        if version == ProtocolVersion::V1_2 && share_headers(&msg).is_some() {
+            let chain = self
+                .ancestry
+                .clone()
+                .ok_or_else(|| invalid_data("Bitcoin ancestry unavailable"))?;
+            let bytes = tokio::task::spawn_blocking(move || ancestry_frame(&chain, msg))
+                .await
+                .map_err(io::Error::other)??;
+            return io.write_all(&bytes).await;
+        }
         let raw_msg = RawMessage::new_with_version(version, msg);
         let mut bytes = Vec::new();
         raw_msg
@@ -313,8 +450,9 @@ pub enum RequestResponseError {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConsensusCodec, GENESIS_TAG_LEN, P2PoolRequestResponseProtocol, ProtocolVersion,
-        kad_protocol_string, network_prologue, request_response_protocol_string,
+        ConsensusCodec, GENESIS_TAG_LEN, MAX_CARRIED_HEADERS, MORE_HEADERS,
+        P2PoolRequestResponseProtocol, ProtocolVersion, carried_headers, kad_protocol_string,
+        network_prologue, request_response_protocol_string, scoped_name,
     };
     use crate::config::Chain;
     use crate::node::messages::{GetShareHeaders, Message, RawMessage, ShareHeaderBatch};
@@ -327,6 +465,59 @@ mod tests {
     use libp2p::request_response::Codec;
     use std::io::ErrorKind;
     use std::str::FromStr;
+
+    #[test]
+    fn ancestry_height_separates_networks_before_activation() {
+        let genesis = ShareBlock::build_genesis_for_network(Chain::Regtest)
+            .unwrap()
+            .block_hash();
+        let name = network_prologue(Chain::Regtest, genesis);
+        assert_eq!(scoped_name(name.clone(), None), name);
+        assert_ne!(
+            scoped_name(name.clone(), Some(5)),
+            scoped_name(name.clone(), Some(6))
+        );
+        let protocol =
+            P2PoolRequestResponseProtocol::new(Chain::Regtest, genesis, ProtocolVersion::V1_2)
+                .scoped(Some(5));
+        assert!(protocol.as_ref().ends_with("/1.2.0/bitcoin-ancestry/5"));
+        assert!(
+            scoped_name(kad_protocol_string(Chain::Regtest, genesis), Some(5))
+                .ends_with("/bitcoin-ancestry/5")
+        );
+    }
+
+    #[test]
+    fn ancestry_trailer_bounds_count_and_consumes_the_exact_frame() {
+        assert_eq!(carried_headers(&[0]).unwrap(), (false, Vec::new()));
+        assert_eq!(
+            carried_headers(&[MORE_HEADERS]).unwrap(),
+            (true, Vec::new())
+        );
+        assert!(carried_headers(&[]).is_err());
+        assert!(carried_headers(&[1]).is_err());
+        assert!(carried_headers(&[0, 0]).is_err());
+        let count = MAX_CARRIED_HEADERS + 1;
+        let mut input = vec![0; 1 + count * 80];
+        input[0] = count as u8;
+        assert!(carried_headers(&input).is_err());
+    }
+
+    #[tokio::test]
+    async fn unconfigured_codec_cannot_send_or_receive_a_scheduled_stream() {
+        let codec = ConsensusCodec::default();
+        let mut stream = Cursor::new(Vec::new());
+        let result = codec
+            .write_message(ProtocolVersion::V1_2, &mut stream, Message::Ack)
+            .await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+        assert!(stream.get_ref().is_empty());
+        let error = codec
+            .read_message(ProtocolVersion::V1_2, &mut stream)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
 
     /// The prologue must stay byte-identical to the string v0.18 nodes use,
     /// or the Noise handshake between old and new nodes fails.
@@ -449,7 +640,7 @@ mod tests {
                 .unwrap(),
             ),
         );
-        let mut codec = ConsensusCodec;
+        let mut codec = ConsensusCodec::default();
         let mut stream = Cursor::new(Vec::new());
 
         codec
@@ -492,7 +683,7 @@ mod tests {
             ),
         );
         let message = Message::GetShareHeaders(request);
-        let mut codec = ConsensusCodec;
+        let mut codec = ConsensusCodec::default();
         let mut stream = Cursor::new(Vec::new());
 
         codec
@@ -513,7 +704,7 @@ mod tests {
         let protocol =
             P2PoolRequestResponseProtocol::new(Chain::Signet, genesis_hash, ProtocolVersion::V1_1);
         let message = Message::Ack;
-        let mut codec = ConsensusCodec;
+        let mut codec = ConsensusCodec::default();
         let mut stream = Cursor::new(Vec::new());
 
         codec
@@ -540,7 +731,7 @@ mod tests {
             .block_hash();
         let protocol =
             P2PoolRequestResponseProtocol::new(Chain::Signet, genesis_hash, ProtocolVersion::V1_1);
-        let mut codec = ConsensusCodec;
+        let mut codec = ConsensusCodec::default();
         let mut stream = Cursor::new(Vec::new());
 
         codec
@@ -582,7 +773,7 @@ mod tests {
             (first, branch),
             (second, Vec::new()),
         ]));
-        let mut codec = ConsensusCodec;
+        let mut codec = ConsensusCodec::default();
         let mut stream = Cursor::new(Vec::new());
 
         codec
@@ -605,7 +796,7 @@ mod tests {
         let protocol =
             P2PoolRequestResponseProtocol::new(Chain::Signet, genesis_hash, ProtocolVersion::V1_1);
         let message = Message::ShareBlock(TestShareBlockBuilder::new().build());
-        let mut codec = ConsensusCodec;
+        let mut codec = ConsensusCodec::default();
         let mut stream = Cursor::new(Vec::new());
 
         codec

@@ -128,7 +128,9 @@ impl GetShareHeaders {
         len += self.stop.consensus_encode(w)?;
         match version {
             ProtocolVersion::V1_0 => {}
-            ProtocolVersion::V1_1 => len += encode_optional_blockhash(&self.resume_after, w)?,
+            ProtocolVersion::V1_1 | ProtocolVersion::V1_2 => {
+                len += encode_optional_blockhash(&self.resume_after, w)?
+            }
         }
         Ok(len)
     }
@@ -143,7 +145,7 @@ impl GetShareHeaders {
         let stop = BlockHash::consensus_decode(r)?;
         let resume_after = match version {
             ProtocolVersion::V1_0 => None,
-            ProtocolVersion::V1_1 => decode_optional_blockhash(r)?,
+            ProtocolVersion::V1_1 | ProtocolVersion::V1_2 => decode_optional_blockhash(r)?,
         };
         Ok(Self {
             locator,
@@ -296,6 +298,8 @@ impl Display for Message {
 /// `branch` never fails on a decoded batch.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ShareHeaderBatch {
+    /// Set by the negotiated Bitcoin ancestry trailer on a shortened page.
+    pub(crate) continues: bool,
     headers: Vec<ShareHeader>,
     /// Index into `branches` for the header at the same position.
     branch_indexes: Vec<u16>,
@@ -328,6 +332,21 @@ impl ShareHeaderBatch {
             headers,
             branch_indexes,
             branches,
+            continues: false,
+        }
+    }
+
+    /// Discard the unsent or unverified suffix and its private branch data.
+    pub(crate) fn keep_prefix(&mut self, count: usize) {
+        if count < self.headers.len() {
+            self.headers.truncate(count);
+            self.branch_indexes.truncate(count);
+            let used = self
+                .branch_indexes
+                .iter()
+                .max()
+                .map_or(0, |index| usize::from(*index) + 1);
+            self.branches.truncate(used);
         }
     }
 
@@ -449,6 +468,7 @@ impl Decodable for ShareHeaderBatch {
             headers,
             branch_indexes,
             branches,
+            continues: false,
         })
     }
 
@@ -716,8 +736,10 @@ impl Decodable for GetData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bitcoin_chain::MAX_CARRIED_HEADERS;
     use crate::shares::validation::MAX_UNCLES;
     use crate::test_utils::TestShareBlockBuilder;
+    use bitcoin::block::Header;
     use bitcoin::consensus::encode;
     use std::str::FromStr;
 
@@ -819,6 +841,7 @@ mod tests {
         }
         let message = Message::ShareHeaders(ShareHeaderBatch::from_headers_with_branches(entries));
         let encoded = encode::serialize(&message);
+        assert!(encoded.len() + 1 + MAX_CARRIED_HEADERS * Header::SIZE <= MAX_P2P_MESSAGE_SIZE);
 
         assert!(
             encoded.len() < MAX_P2P_MESSAGE_SIZE,

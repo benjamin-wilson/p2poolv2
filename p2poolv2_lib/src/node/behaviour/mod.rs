@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod request_response;
+use crate::bitcoin_chain::BitcoinChain;
 use crate::config::Config;
 use bitcoin::BlockHash;
 use libp2p::connection_limits;
@@ -15,12 +16,13 @@ use libp2p::{
     swarm::NetworkBehaviour,
 };
 use request_response::{
-    ConsensusCodec, P2PoolRequestResponseProtocol, SUPPORTED_PROTOCOL_VERSIONS,
-    kad_protocol_string, network_prologue,
+    ConsensusCodec, P2PoolRequestResponseProtocol, ProtocolVersion, SUPPORTED_PROTOCOL_VERSIONS,
+    kad_protocol_string, network_prologue, scoped_name,
 };
 use request_response::{RequestResponseBehaviour, RequestResponseEvent};
 use std::convert::Infallible;
 use std::error::Error;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Interval between ping probes sent to each connected peer
@@ -60,11 +62,28 @@ impl P2PoolBehaviour {
         config: &Config,
         genesis_hash: BlockHash,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::with_ancestry(local_key, config, genesis_hash, None)
+    }
+
+    pub(super) fn with_ancestry(
+        local_key: &Keypair,
+        config: &Config,
+        genesis_hash: BlockHash,
+        ancestry: Option<Arc<BitcoinChain>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let activation = ancestry.as_ref().map(|chain| chain.activation_height());
+        let versions: &[ProtocolVersion] = if activation.is_some() {
+            &[ProtocolVersion::V1_2]
+        } else {
+            &SUPPORTED_PROTOCOL_VERSIONS
+        };
         // Initialise Kademlia
         let store = MemoryStore::new(local_key.public().to_peer_id());
-        let mut kad_config = kad::Config::new(libp2p::StreamProtocol::try_from_owned(
-            kad_protocol_string(config.stratum.chain, genesis_hash),
-        )?);
+        let mut kad_config =
+            kad::Config::new(libp2p::StreamProtocol::try_from_owned(scoped_name(
+                kad_protocol_string(config.stratum.chain, genesis_hash),
+                activation,
+            ))?);
         kad_config.set_query_timeout(tokio::time::Duration::from_secs(60));
 
         let mut kademlia_behaviour =
@@ -72,7 +91,10 @@ impl P2PoolBehaviour {
         kademlia_behaviour.set_mode(Some(kad::Mode::Server));
 
         let identify_config = identify::Config::new(
-            network_prologue(config.stratum.chain, genesis_hash),
+            scoped_name(
+                network_prologue(config.stratum.chain, genesis_hash),
+                activation,
+            ),
             local_key.public(),
         )
         .with_agent_version(format!("p2poolv2/{}", env!("CARGO_PKG_VERSION")))
@@ -96,14 +118,15 @@ impl P2PoolBehaviour {
             identify: identify_behaviour,
             ping: ping_behaviour,
             request_response: RequestResponseBehaviour::with_codec(
-                ConsensusCodec,
-                SUPPORTED_PROTOCOL_VERSIONS.into_iter().map(|version| {
+                ConsensusCodec::new(ancestry),
+                versions.iter().copied().map(|version| {
                     (
                         P2PoolRequestResponseProtocol::new(
                             config.stratum.chain,
                             genesis_hash,
                             version,
-                        ),
+                        )
+                        .scoped(activation),
                         ProtocolSupport::Full,
                     )
                 }),

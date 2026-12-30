@@ -257,6 +257,10 @@ pub async fn handle_share_headers<C: Send + Sync>(
         }
     }
 
+    if header_batch.continues {
+        return request_next_headers(peer_id, share_headers, &swarm_tx).await;
+    }
+
     let first_blockhash = share_headers[0].block_hash();
 
     trigger_or_request(

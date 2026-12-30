@@ -11,8 +11,10 @@ use bitcoin::BlockHash;
 use bitcoin::block::Header;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const REJECTED_LIMIT: usize = 1024;
+const DROP_LIFETIME: Duration = Duration::from_secs(10);
 const VIEW_LIMIT: usize = 2;
 
 pub(super) struct HeaderIndex {
@@ -22,6 +24,9 @@ pub(super) struct HeaderIndex {
     pub(super) tip: Option<BlockHash>,
     /// Reused by consecutive shares, invalidated even on a new side branch.
     cached: VecDeque<(BlockHash, Arc<Eligibility>)>,
+    /// A hint for descendants only. A complete copy is always retried.
+    dropped: HashMap<BlockHash, (Instant, BlockHash)>,
+    dropped_order: VecDeque<BlockHash>,
     rejected: VecDeque<(BlockHash, HeaderError)>,
 }
 
@@ -39,6 +44,8 @@ impl HeaderIndex {
             active: HashSet::with_capacity(context.len()),
             tip: None,
             cached: VecDeque::with_capacity(VIEW_LIMIT),
+            dropped: HashMap::with_capacity(REJECTED_LIMIT),
+            dropped_order: VecDeque::with_capacity(REJECTED_LIMIT),
             rejected: VecDeque::new(),
         };
         index.extend(context);
@@ -56,6 +63,28 @@ impl HeaderIndex {
                 .into_iter()
                 .map(|(height, header)| (header.block_hash(), (height, header))),
         );
+    }
+
+    /// Bound repeated requests for a missing share. Forget the hint as
+    /// soon as the missing Bitcoin header arrives, even on a different peer.
+    pub(super) fn remember_drop(&mut self, share: BlockHash, missing: BlockHash, now: Instant) {
+        if let Some(record) = self.dropped.get_mut(&share) {
+            *record = (now, missing);
+            return;
+        }
+        if self.dropped.len() >= REJECTED_LIMIT
+            && let Some(oldest) = self.dropped_order.pop_front()
+        {
+            self.dropped.remove(&oldest);
+        }
+        self.dropped.insert(share, (now, missing));
+        self.dropped_order.push_back(share);
+    }
+
+    pub(super) fn recently_dropped(&self, share: &BlockHash, now: Instant) -> bool {
+        self.dropped.get(share).is_some_and(|(when, missing)| {
+            now.saturating_duration_since(*when) < DROP_LIFETIME && !self.contains(missing)
+        })
     }
 
     /// Recheck stored branches in ascending height order. The key's height
