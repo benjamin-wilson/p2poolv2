@@ -13,13 +13,15 @@ pub mod background_tasks;
 pub mod preflight;
 pub mod signal;
 
+use bitcoindrpc::BitcoindRpcClient;
 use p2poolv2_api::start_api_server;
 use p2poolv2_electrum::start_electrum_server;
 use p2poolv2_lib::accounting::payout::build_payout_for_mode;
 use p2poolv2_lib::accounting::payout::simple_pplns::share_worker::PplnsShareWorker;
 use p2poolv2_lib::accounting::stats::metrics;
-use p2poolv2_lib::config::Config;
-use p2poolv2_lib::forks::build_fork_schedule;
+use p2poolv2_lib::bitcoin_chain::BitcoinChain;
+use p2poolv2_lib::config::{Config, PoolMode};
+use p2poolv2_lib::forks::{Fork, build_fork_schedule};
 use p2poolv2_lib::monitoring_events::create_monitoring_event_channel;
 use p2poolv2_lib::node::actor::NodeHandle;
 use p2poolv2_lib::pool_difficulty::PoolDifficulty;
@@ -31,7 +33,7 @@ use p2poolv2_lib::stratum::client_connections::start_connections_handler;
 use p2poolv2_lib::stratum::emission::Emission;
 use p2poolv2_lib::stratum::server::StratumServerBuilder;
 use p2poolv2_lib::stratum::tls::StratumTlsConfig;
-use p2poolv2_lib::stratum::work::gbt::start_gbt;
+use p2poolv2_lib::stratum::work::gbt::start_gbt_with_ancestry;
 use p2poolv2_lib::stratum::work::notify::start_notify;
 use p2poolv2_lib::stratum::work::prepared_notify::PreparedNotifyParams;
 use p2poolv2_lib::stratum::work::tracker::start_tracker_actor;
@@ -219,6 +221,21 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         ),
     }
 
+    let schedule = build_fork_schedule(stratum_config.chain, &config.forks);
+    let activation = if stratum_config.mode == PoolMode::P2poolv2 {
+        schedule.activation_height(Fork::BitcoinAncestry)
+    } else {
+        None
+    };
+    let pinned = store.bitcoin_ancestry_height().map_err(|error| {
+        error!("Cannot read the Bitcoin ancestry schedule: {error}");
+        ExitCode::FAILURE
+    })?;
+    if pinned.is_some() && pinned != activation {
+        error!("Bitcoin ancestry activation {activation:?} differs from stored {pinned:?}");
+        return Err(ExitCode::FAILURE);
+    }
+
     let (write_tx, write_rx) = write_channel();
     let store_writer = StoreWriter::new(store.clone(), write_rx);
     let exit_sender_store = exit_sender.clone();
@@ -271,6 +288,42 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
         }
     }
 
+    let chain_store_handle = if let Some(activation) = activation {
+        if pinned.is_none() {
+            let candidate = chain_store_handle
+                .get_candidate_tip_height()
+                .map_err(|error| {
+                    error!("Cannot check the candidate height for Bitcoin ancestry: {error}");
+                    ExitCode::FAILURE
+                })?;
+            let highest = height.max(candidate.unwrap_or(height));
+            if highest > 0 && highest >= activation {
+                error!("Cannot retroactively validate stored shares at the configured activation");
+                return Err(ExitCode::FAILURE);
+            }
+        }
+        let rpc = &config.bitcoinrpc;
+        let client =
+            BitcoindRpcClient::new(&rpc.url, &rpc.username, &rpc.password).map_err(|error| {
+                error!("Failed to open the Bitcoin ancestry client: {error}");
+                ExitCode::FAILURE
+            })?;
+        let mut shutdown = exit_sender.subscribe();
+        let ancestry = tokio::select! {
+            _ = shutdown.wait_for(|reason| *reason != ShutdownReason::None) => return Err(ExitCode::SUCCESS),
+            result = BitcoinChain::open(
+                stratum_config.chain, activation, &genesis.header,
+                chain_store_handle.store_handle().clone(), &client,
+            ) => result.map_err(|error| {
+                error!("Cannot initialise Bitcoin ancestry: {error}");
+                ExitCode::FAILURE
+            })?,
+        };
+        chain_store_handle.with_bitcoin_chain(ancestry)
+    } else {
+        chain_store_handle
+    };
+
     background_tasks::start_background_tasks(
         config.stratum.mode,
         store.clone(),
@@ -281,7 +334,6 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     );
 
     let network = stratum_config.network();
-    build_fork_schedule(stratum_config.chain, &config.forks);
     let bitcoinrpc_config = config.bitcoinrpc.clone();
 
     let (stratum_shutdown_tx, stratum_shutdown_rx) = tokio::sync::oneshot::channel();
@@ -299,14 +351,16 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
     };
 
     let exit_sender_gbt = exit_sender.clone();
+    let ancestry_for_templates = chain_store_handle.bitcoin_chain();
     let exit_receiver_gbt = exit_sender.subscribe();
     tokio::spawn(async move {
-        if let Err(e) = start_gbt(
+        if let Err(e) = start_gbt_with_ancestry(
             bitcoinrpc_config_cloned,
             notify_tx_for_gbt,
             GBT_POLL_INTERVAL,
             network,
             zmq_trigger_rx,
+            ancestry_for_templates,
         )
         .await
             && *exit_receiver_gbt.borrow() == ShutdownReason::None
@@ -326,6 +380,12 @@ pub async fn build_node(config: Config) -> Result<(NodeHandles, NodeRunner), Exi
 
     let cloned_stratum_config = stratum_config.clone();
     let (payout, shared_pplns_window) = build_payout_for_mode(stratum_config.mode, network);
+    if let Some(ancestry) = chain_store_handle.bitcoin_chain() {
+        shared_pplns_window
+            .write()
+            .map_err(|_| ExitCode::FAILURE)?
+            .set_bitcoin_ancestry(ancestry.activation_height(), genesis.block_hash(), ancestry);
+    }
     let exit_sender_notify = exit_sender.clone();
     let exit_receiver_notify = exit_sender.subscribe();
     tokio::spawn(async move {

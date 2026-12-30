@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::bitcoin_chain::BitcoinChain;
 use crate::stratum::work::block_template::BlockTemplate;
 use crate::stratum::work::error::WorkError;
 use crate::stratum::work::notify::{NotifyCmd, NotifySender};
@@ -107,6 +108,7 @@ async fn fetch_and_send_template(
     bitcoind: &BitcoindRpcClient,
     network: bitcoin::Network,
     result_tx: &NotifySender,
+    bitcoin_chain: Option<&BitcoinChain>,
 ) -> Result<bool, WorkError> {
     let template = match get_block_template(bitcoind, network).await {
         Ok(template) => template,
@@ -121,6 +123,20 @@ async fn fetch_and_send_template(
         }
     };
     template.check_required_rules()?;
+    if let Some(chain) = bitcoin_chain {
+        let parent = template.previousblockhash.parse().map_err(|_| WorkError {
+            message: "Malformed Bitcoin template parent".to_string(),
+        })?;
+        let height = template.height.checked_sub(1).ok_or_else(|| WorkError {
+            message: "Bitcoin template height is zero".to_string(),
+        })?;
+        chain
+            .sync_parent(bitcoind, parent, height)
+            .await
+            .map_err(|error| WorkError {
+                message: format!("Cannot verify the new template parent: {error}"),
+            })?;
+    }
     if result_tx
         .send(NotifyCmd::SendToAll {
             template: Arc::new(template),
@@ -146,7 +162,28 @@ pub async fn start_gbt(
     result_tx: NotifySender,
     poll_interval: u64,
     network: bitcoin::Network,
+    zmq_trigger_rx: tokio::sync::mpsc::Receiver<()>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    start_gbt_with_ancestry(
+        bitcoin_config,
+        result_tx,
+        poll_interval,
+        network,
+        zmq_trigger_rx,
+        None,
+    )
+    .await
+}
+
+/// Publish only templates whose parents are available to the configured
+/// payout rule. The legacy path performs no header RPCs.
+pub async fn start_gbt_with_ancestry(
+    bitcoin_config: BitcoinRpcConfig,
+    result_tx: NotifySender,
+    poll_interval: u64,
+    network: bitcoin::Network,
     mut zmq_trigger_rx: tokio::sync::mpsc::Receiver<()>,
+    bitcoin_chain: Option<Arc<BitcoinChain>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Create the RPC client once and reuse it for all requests
     let bitcoind = match BitcoindRpcClient::new(
@@ -176,13 +213,13 @@ pub async fn start_gbt(
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                fetch_and_send_template(&bitcoind, network, &result_tx).await?;
+                fetch_and_send_template(&bitcoind, network, &result_tx, bitcoin_chain.as_deref()).await?;
             }
             result = zmq_trigger_rx.recv() => {
                 match result {
                     Some(_) => {
                         debug!("Received ZMQ block notification");
-                        if fetch_and_send_template(&bitcoind, network, &result_tx).await? {
+                        if fetch_and_send_template(&bitcoind, network, &result_tx, bitcoin_chain.as_deref()).await? {
                             interval.reset();
                         }
                     }
