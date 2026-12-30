@@ -86,6 +86,16 @@ pub async fn handle_share_block(
         return Err(gate_error);
     }
 
+    if !chain_store_handle.can_buffer_share(&share_block.header)? {
+        let _ = block_fetcher_handle
+            .send(BlockFetcherEvent::BlockNotDelivered {
+                blockhash: block_hash,
+                peer_id,
+            })
+            .await;
+        return Ok(());
+    }
+
     clear_block_fetch(block_fetcher_handle, block_hash).await;
 
     // Send to BlockReceiver actor for dependency buffering, ASERT
@@ -237,6 +247,10 @@ mod tests {
             .with(eq(block_hash))
             .returning(|_| false);
 
+        chain_store_handle
+            .expect_can_buffer_share()
+            .return_once(|_| Ok(true));
+
         let mut mock_validator = MockDefaultShareValidator::default();
         mock_validator
             .expect_validate_header_on_arrival()
@@ -284,6 +298,47 @@ mod tests {
             BlockFetcherEvent::BlockRequestCompleted(hash) => assert_eq!(hash, block_hash),
             other => panic!("Expected BlockRequestCompleted, got: {other}"),
         }
+    }
+
+    #[tokio::test]
+    async fn missing_header_sync_does_not_buffer_or_complete_a_fetch() {
+        let mut store = ChainStoreHandle::default();
+        let test_data = load_share_headers_test_data();
+        let header: ShareHeader =
+            serde_json::from_value(test_data["valid_header"].clone()).unwrap();
+        let block = empty_share_block_from_header(header);
+        let hash = block.block_hash();
+        store.expect_share_block_exists().return_once(|_| false);
+        store.expect_can_buffer_share().return_once(|_| Ok(false));
+        let mut validator = MockDefaultShareValidator::default();
+        validator
+            .expect_validate_header_on_arrival()
+            .return_once(|_| Ok(()));
+        validator
+            .expect_validate_coinbase_proof()
+            .return_once(|_, _| Ok(()));
+        validator
+            .expect_validate_block_size()
+            .return_once(|_| Ok(()));
+        validator
+            .expect_validate_body_matches_header()
+            .return_once(|_| Ok(()));
+        let (validation, mut received) = validation_worker::create_validation_channel();
+        let (buffer, mut pending) = create_block_receiver_channel();
+        let (fetcher, mut events) = create_block_fetcher_channel();
+        let source = PeerId::random();
+        handle_share_block(
+            block, source, &store, validation, &buffer, &fetcher, &validator,
+        )
+        .await
+        .unwrap();
+        assert!(received.try_recv().is_err());
+        assert!(pending.try_recv().is_err());
+        assert!(
+            matches!(events.try_recv(), Ok(BlockFetcherEvent::BlockNotDelivered {blockhash,peer_id})
+            if blockhash == hash && peer_id == source)
+        );
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]

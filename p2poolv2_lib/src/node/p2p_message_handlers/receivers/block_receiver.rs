@@ -17,7 +17,7 @@ use crate::store::block_tx_metadata::Status;
 use crate::store::prune_blocks::prune_height_for_tip;
 use crate::store::writer::StoreError;
 use bitcoin::BlockHash;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -219,8 +219,16 @@ impl BlockReceiver {
     fn current_prune_height(&mut self) -> u32 {
         match self.chain_store_handle.get_candidate_tip_height() {
             Ok(Some(tip_height)) => {
-                self.last_prune_height = prune_height_for_tip(tip_height);
-                self.last_prune_height
+                let boundary = prune_height_for_tip(tip_height);
+                if boundary > self.last_prune_height
+                    && !self.pending.is_empty()
+                    && self.chain_store_handle.bitcoin_chain().is_some()
+                    && let Err(error) = self.discard_pruned_parents(boundary)
+                {
+                    warn!("Cannot check pending share parents at {boundary}: {error}");
+                }
+                self.last_prune_height = boundary;
+                boundary
             }
             Ok(None) => 0,
             Err(error) => {
@@ -231,6 +239,37 @@ impl BlockReceiver {
                 self.last_prune_height
             }
         }
+    }
+
+    /// Never wait for a body below the fetch boundary. Keep entries when
+    /// metadata is unavailable and preserve the order of surviving bodies.
+    fn discard_pruned_parents(&mut self, boundary: u32) -> Result<(), StoreError> {
+        let parents: Vec<_> = self
+            .pending
+            .values()
+            .map(|body| body.share_block.header.prev_share_blockhash)
+            .collect();
+        let old: HashSet<_> = self
+            .chain_store_handle
+            .get_block_metadata_batch(&parents)?
+            .into_iter()
+            .filter(|(_, metadata)| {
+                metadata
+                    .expected_height
+                    .is_some_and(|height| height < boundary)
+            })
+            .map(|(hash, _)| hash)
+            .collect();
+        let stale: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, body)| old.contains(&body.share_block.header.prev_share_blockhash))
+            .map(|(hash, _)| *hash)
+            .collect();
+        for hash in stale {
+            self.remove_from_pending(&hash);
+        }
+        Ok(())
     }
 
     /// Whether the block's parent and uncles have the data validation needs.
@@ -950,6 +989,58 @@ mod tests {
         );
 
         assert_eq!(receiver.current_prune_height(), 5);
+    }
+
+    #[test]
+    fn waiting_body_expires_only_after_its_parent_leaves_the_fetch_range() {
+        let older = BlockHash::from_byte_array([1; 32]);
+        let current = BlockHash::from_byte_array([2; 32]);
+        let mut store = ChainStoreHandle::default();
+        store
+            .expect_get_block_metadata_batch()
+            .times(1)
+            .return_once(move |_| {
+                let parent = BlockMetadata {
+                    expected_height: Some(10),
+                    chain_work: bitcoin::Work::from_be_bytes([0; 32]),
+                    status: Status::HeaderValid,
+                    chain: ChainMembership::Candidate,
+                };
+                Ok(vec![
+                    (older, parent.clone()),
+                    (
+                        current,
+                        BlockMetadata {
+                            expected_height: Some(11),
+                            ..parent
+                        },
+                    ),
+                ])
+            });
+        let (_, events) = create_block_receiver_channel();
+        let (fetch, _) = block_fetcher::create_block_fetcher_channel();
+        let (validate, _) = validation_worker::create_validation_channel();
+        let mut receiver = BlockReceiver::new(
+            events,
+            Arc::new(MockDefaultShareValidator::default()),
+            store,
+            fetch,
+            validate,
+        );
+        let first = TestShareBlockBuilder::new()
+            .prev_share_blockhash(older.to_string())
+            .build();
+        let second = TestShareBlockBuilder::new()
+            .prev_share_blockhash(current.to_string())
+            .build();
+        let known = second.block_hash();
+        receiver.add_to_pending(first.block_hash(), first);
+        receiver.add_to_pending(known, second);
+        receiver.discard_pruned_parents(11).unwrap();
+        assert_eq!(receiver.pending_count(), 1);
+        assert_eq!(receiver.pending_order.front(), Some(&known));
+        assert!(!receiver.descendants.contains_key(&older));
+        assert_eq!(receiver.descendants.get(&current), Some(&vec![known]));
     }
 
     /// With no candidate chain yet, nothing is exempt: every ancestor needs its

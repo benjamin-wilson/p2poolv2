@@ -123,7 +123,18 @@ pub async fn handle_request<C: Send + Sync, T: TimeProvider + Send + Sync>(
                 error!("Failed to send ShareBlock ack to peer {}: {err}", ctx.peer);
                 return Err(format!("Failed to send ShareBlock ack: {err}").into());
             }
-            let parent_hash = share_block.header.prev_share_blockhash;
+            let parent = [share_block.header.prev_share_blockhash];
+            let mut dependencies = Vec::new();
+            let missing = if !share_block.header.uncles.is_empty()
+                && ctx.chain_store_handle.bitcoin_chain().is_some()
+            {
+                dependencies.reserve(share_block.header.uncles.len() + 1);
+                dependencies.extend_from_slice(&parent);
+                dependencies.extend_from_slice(&share_block.header.uncles);
+                dependencies.as_slice()
+            } else {
+                &parent
+            };
             handle_share_block(
                 share_block,
                 ctx.peer,
@@ -135,7 +146,7 @@ pub async fn handle_request<C: Send + Sync, T: TimeProvider + Send + Sync>(
             )
             .await?;
             request_headers_for_missing_blocks(
-                &[parent_hash],
+                missing,
                 ctx.peer,
                 ctx.chain_store_handle,
                 ctx.swarm_tx,

@@ -10,8 +10,9 @@
 
 use crate::accounting::payout::sharechain_pplns::pplns_window::PRUNE_INTERVAL;
 use crate::accounting::payout::simple_pplns::SimplePplnsShare;
+use crate::bitcoin_chain::{AncestryError, BitcoinChain};
 use crate::config::PoolMode;
-use crate::shares::share_block::{ShareBlock, ShareHeader};
+use crate::shares::share_block::{ShareBlock, ShareHeader, is_terminal_blockhash};
 use crate::store::block_tx_metadata::{BlockMetadata, Status};
 use crate::store::dag_store::{BlockValidSearch, MAX_UNCLES_DEPTH, ShareDag, UncleInfo};
 use crate::store::found_block::{FoundBlock, LatestFoundBlocks};
@@ -21,6 +22,7 @@ use crate::store::transaction_store::{OutputOrigin, PrevoutCheck};
 use crate::store::writer::{StoreError, StoreHandle};
 use bitcoin::{BlockHash, TxMerkleNode, Work};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
@@ -69,6 +71,7 @@ pub struct MiningBase {
 /// while writes are serialized through the store writer.
 #[derive(Clone)]
 pub struct ChainStoreHandle {
+    bitcoin_chain: Option<Arc<BitcoinChain>>,
     store_handle: StoreHandle,
     network: bitcoin::Network,
 }
@@ -79,6 +82,7 @@ impl ChainStoreHandle {
         Self {
             store_handle,
             network,
+            bitcoin_chain: None,
         }
     }
 
@@ -156,6 +160,45 @@ impl ChainStoreHandle {
             }
             result => result,
         }
+    }
+
+    /// Install the shared Bitcoin history before cloning handles for workers.
+    pub fn with_bitcoin_chain(mut self, chain: Arc<BitcoinChain>) -> Self {
+        self.bitcoin_chain = Some(chain);
+        self
+    }
+
+    pub fn bitcoin_chain(&self) -> Option<Arc<BitcoinChain>> {
+        self.bitcoin_chain.clone()
+    }
+
+    /// Only bodies can wait in the ancestry-enabled receive buffer. A
+    /// missing parent or uncle header is recovered by the header sync path.
+    pub fn can_buffer_share(&self, header: &ShareHeader) -> Result<bool, AncestryError> {
+        let Some(chain) = &self.bitcoin_chain else {
+            return Ok(true);
+        };
+        match chain.require_parent(header) {
+            Ok(()) => {}
+            Err(AncestryError::Unknown(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        let store = self.store_handle.store();
+        Ok((is_terminal_blockhash(&header.prev_share_blockhash)
+            || store.share_header_exists(&header.prev_share_blockhash))
+            && header
+                .uncles
+                .iter()
+                .all(|uncle| store.share_header_exists(uncle)))
+    }
+
+    fn require_bitcoin_parent(&self, header: &ShareHeader) -> Result<(), StoreError> {
+        if let Some(chain) = &self.bitcoin_chain {
+            chain
+                .require_parent(header)
+                .map_err(|error| StoreError::NotFound(error.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Get direct access to the underlying store handle.
@@ -929,6 +972,7 @@ impl ChainStoreHandle {
     ///
     /// Calculates height and chain work and stores the share. Reorgs are handled by OrganiseWorker
     pub async fn add_share_block(&self, share: ShareBlock) -> Result<(), StoreError> {
+        self.require_bitcoin_parent(&share.header)?;
         debug!("Adding share to chain: {:?}", share.block_hash());
 
         let share_work = share.header.get_work();
@@ -954,6 +998,7 @@ impl ChainStoreHandle {
         share: ShareBlock,
     ) -> Result<Option<u32>, StoreError> {
         let blockhash = share.block_hash();
+        self.require_bitcoin_parent(&share.header)?;
         debug!("Adding share and organising header atomically: {blockhash:?}");
         self.store_handle
             .add_share_block_and_organise_header(share)
@@ -963,6 +1008,7 @@ impl ChainStoreHandle {
     /// Organise a header into the candidate chain.
     /// Returns the new candidate height if the candidate chain changed.
     pub async fn organise_header(&self, header: ShareHeader) -> Result<Option<u32>, StoreError> {
+        self.require_bitcoin_parent(&header)?;
         let blockhash = header.block_hash();
         let result = self.store_handle.organise_header(header).await?;
         debug!("Organised header {blockhash} into candidate chain");
@@ -1164,6 +1210,8 @@ impl ChainStoreHandle {
 #[cfg(test)]
 mockall::mock! {
     pub ChainStoreHandle {
+        pub fn bitcoin_chain(&self) -> Option<Arc<BitcoinChain>>;
+        pub fn can_buffer_share(&self, header: &ShareHeader) -> Result<bool, AncestryError>;
         pub fn is_candidate(&self, blockhash: &BlockHash) -> bool;
         pub fn get_block_metadata(&self, hash: &BlockHash) -> Result<BlockMetadata, StoreError>;
         pub fn get_block_metadata_batch(&self, blockhashes: &[BlockHash]) -> Result<Vec<(BlockHash, BlockMetadata)>, StoreError>;
