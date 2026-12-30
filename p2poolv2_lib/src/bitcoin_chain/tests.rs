@@ -7,12 +7,14 @@
 //! and raw(52) after invalidating the first branch.
 
 use super::*;
+use crate::accounting::payout::sharechain_pplns::pplns_window::PAYOUT_DEPTH;
 use crate::node::behaviour::request_response::{
     ConsensusCodec, P2PoolRequestResponseProtocol, ProtocolVersion,
 };
 use crate::node::messages::{Message, ShareHeaderBatch};
 use crate::shares::share_block::ShareBlock;
 use crate::store::Store;
+use crate::store::dag_store::MAX_UNCLES_DEPTH;
 use crate::test_utils::{TestShareBlockBuilder, setup_test_chain_store_handle};
 use bitcoin::Network;
 use bitcoin::blockdata::constants::genesis_block;
@@ -313,6 +315,53 @@ async fn local_core_link_is_checked_and_restored_without_peer_rpc() {
             .unwrap(),
         Some(8)
     );
+}
+
+#[tokio::test]
+async fn historical_exemption_ends_at_the_oldest_potentially_payable_uncle() {
+    let genesis = ShareBlock::build_genesis_for_network(Chain::Regtest).unwrap();
+    let first: Header = deserialize_hex(FIRST).unwrap();
+    let root = genesis.header.bitcoin_header;
+    let (store, _directory) = setup_test_chain_store_handle(true).await;
+    store.init_or_setup_genesis(genesis.clone()).await.unwrap();
+    let activation = PAYOUT_DEPTH as u32 + u32::from(MAX_UNCLES_DEPTH) + 2;
+    assert_eq!(migration::first_required(activation), 3);
+    let chain = Arc::new(BitcoinChain {
+        network: Chain::Regtest,
+        activation,
+        genesis_share: genesis.block_hash(),
+        store: store.store_handle().clone(),
+        index: RwLock::new(HeaderIndex::new(vec![(0, root)])),
+        writer: Mutex::new(()),
+    });
+    let mut oldest = TestShareBlockBuilder::new()
+        .prev_share_blockhash(genesis.block_hash().to_string())
+        .build()
+        .header;
+    oldest.bitcoin_header.prev_blockhash = first.block_hash();
+    oldest.bitcoin_height = u64::MAX;
+    let mut older = oldest.clone();
+    older.prev_share_blockhash = oldest.block_hash();
+    let mut protected = older.clone();
+    protected.prev_share_blockhash = older.block_hash();
+    protected.bitcoin_height = 0;
+    let page = [oldest.clone(), older.clone(), protected.clone()];
+    assert!(chain.require_parent(&older).is_err());
+    assert_eq!(chain.receive_proof(&page, &[]).await.unwrap(), 2);
+    assert!(chain.proof_for(&page, true).is_err());
+    assert!(
+        chain
+            .proof_for(&page[..2], true)
+            .unwrap()
+            .headers
+            .is_empty()
+    );
+    let store = store.with_bitcoin_chain(Arc::clone(&chain));
+    store.organise_header(oldest).await.unwrap();
+    store.organise_header(older).await.unwrap();
+    assert!(store.organise_header(protected.clone()).await.is_err());
+    assert_eq!(chain.receive_proof(&page, &[first]).await.unwrap(), 3);
+    store.organise_header(protected).await.unwrap();
 }
 
 #[tokio::test]

@@ -30,6 +30,7 @@ use index::HeaderIndex;
 use rules::HeaderError;
 use std::error::Error;
 use std::fmt;
+use std::slice;
 use std::sync::Arc;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -111,6 +112,11 @@ impl BitcoinChain {
     pub fn require_parent(&self, share: &ShareHeader) -> Result<()> {
         if self.read()?.contains(&share.bitcoin_header.prev_blockhash)
             || share.block_hash() == self.genesis_share
+        {
+            return Ok(());
+        }
+        if let Some(page) = self.legacy_page(slice::from_ref(share))?
+            && page.resolve()?.contains(&share.block_hash())
         {
             return Ok(());
         }

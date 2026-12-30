@@ -180,7 +180,7 @@ impl BitcoinChain {
                 .write()?
                 .verify(service.network, &missing, unix_time()?)?;
             seed.extend_from_slice(&entries);
-            check_legacy_parents(&service.store, &seed)?;
+            check_legacy_parents(&service.store, &seed, service.activation)?;
             Ok::<_, AncestryError>((seed, entries))
         })
         .await

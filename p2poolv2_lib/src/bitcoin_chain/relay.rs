@@ -44,18 +44,31 @@ impl BitcoinChain {
                 parents.insert(hash, relay_parent(&parent));
             }
         }
+        let legacy = match self.legacy_page(shares)? {
+            Some(page) => page.resolve()?,
+            None => HashSet::with_capacity(0),
+        };
         let index = self.read()?;
         let mut selected = BTreeMap::new();
         let mut share_count = 0;
         for share in shares {
-            if share.block_hash() != self.genesis_share {
+            let hash = share.block_hash();
+            let tip = share.bitcoin_header.prev_blockhash;
+            if hash != self.genesis_share && !index.contains(&tip) && !legacy.contains(&hash) {
+                return Err(AncestryError::Unknown(tip));
+            }
+            if hash != self.genesis_share && index.contains(&tip) {
                 let previous = parents
                     .get(&share.prev_share_blockhash)
                     .ok_or(AncestryError::MissingDependency(share.prev_share_blockhash))?;
-                let tip = share.bitcoin_header.prev_blockhash;
                 let first = page && share_count == 0;
                 if first || tip != *previous {
-                    let path = index.path(tip, *previous, first)?;
+                    let path = if index.contains(previous) {
+                        index.path(tip, *previous, first)?
+                    } else {
+                        // Start anew after an archived, unplaceable parent.
+                        index.path(tip, tip, true)?
+                    };
                     let additional = path
                         .iter()
                         .filter(|(key, _)| !selected.contains_key(key))
@@ -91,6 +104,12 @@ impl BitcoinChain {
                 Err(error) => return Err(error),
             }
         }
+        let legacy = match self.legacy_page(shares)? {
+            Some(page) => tokio::task::spawn_blocking(move || page.resolve())
+                .await
+                .map_err(|_| AncestryError::Unavailable)??,
+            None => HashSet::with_capacity(0),
+        };
         let index = self.read()?;
         let now = Instant::now();
         for (position, share) in shares.iter().enumerate() {
@@ -103,7 +122,10 @@ impl BitcoinChain {
                 };
             }
             let parent = share.bitcoin_header.prev_blockhash;
-            if !index.contains(&parent) && share.block_hash() != self.genesis_share {
+            if !index.contains(&parent)
+                && share.block_hash() != self.genesis_share
+                && !legacy.contains(&share.block_hash())
+            {
                 drop(index);
                 self.write()?.remember_drop(share.block_hash(), parent, now);
                 return if position == 0 {
