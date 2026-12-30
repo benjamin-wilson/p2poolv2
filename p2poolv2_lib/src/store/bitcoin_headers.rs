@@ -37,7 +37,7 @@ impl Store {
     }
 
     /// Load headers for contextual verification before accepting any shares.
-    pub fn bitcoin_headers(&self) -> Result<Vec<(u32, Header)>, StoreError> {
+    pub(crate) fn bitcoin_headers(&self) -> Result<Vec<(u32, Header)>, StoreError> {
         let family = self.db.cf_handle(&ColumnFamily::Metadata).unwrap();
         let mut entries = Vec::new();
         let cursor = IteratorMode::From(HEADERS, Direction::Forward);

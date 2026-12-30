@@ -16,6 +16,7 @@ use crate::store::found_block::{FoundBlock, LatestFoundBlocks};
 use crate::store::prune_blocks::PruneStats;
 use crate::store::stored_user::StoredUser;
 use crate::store::transaction_store::PrevoutCheck;
+use bitcoin::block::Header;
 use bitcoin::{BlockHash, TxMerkleNode, Work};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -267,6 +268,23 @@ impl StoreHandle {
         self.write_tx
             .send(WriteCommand::AddShareBlockAndOrganiseHeader {
                 share,
+                reply: reply_tx,
+            })
+            .map_err(|_| StoreError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| StoreError::ChannelClosed)?
+    }
+
+    /// Commit one verified branch segment, including its activation marker.
+    pub(crate) async fn add_bitcoin_headers(
+        &self,
+        activation: u32,
+        entries: Vec<(u32, Header)>,
+    ) -> Result<(), StoreError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.write_tx
+            .send(WriteCommand::AddBitcoinHeaders {
+                activation,
+                entries,
                 reply: reply_tx,
             })
             .map_err(|_| StoreError::ChannelClosed)?;
