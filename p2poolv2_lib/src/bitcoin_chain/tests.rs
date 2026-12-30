@@ -636,3 +636,53 @@ async fn dense_bitcoin_history_resumes_at_the_last_fully_proven_share() {
     assert_eq!(result.headers(), &[first]);
     assert!(result.continues);
 }
+
+#[tokio::test]
+async fn empty_page_wire_vectors_require_exactly_one_empty_trailer() {
+    let genesis = ShareBlock::build_genesis_for_network(Chain::Regtest).unwrap();
+    let (store, _directory) = setup_test_chain_store_handle(true).await;
+    let root = genesis.header.bitcoin_header;
+    let mut codec = ConsensusCodec::new(Some(Arc::new(BitcoinChain {
+        network: Chain::Regtest,
+        activation: 9,
+        genesis_share: genesis.block_hash(),
+        store: store.store_handle().clone(),
+        index: RwLock::new(HeaderIndex::new(vec![(0, root)])),
+        writer: Mutex::new(()),
+    })));
+    let protocol = P2PoolRequestResponseProtocol::new(
+        Chain::Regtest,
+        genesis.block_hash(),
+        ProtocolVersion::V1_2,
+    )
+    .scoped(Some(9));
+    let empty = Message::ShareHeaders(ShareHeaderBatch::default());
+    let mut encoded = Cursor::new(Vec::new());
+    codec
+        .write_response(&protocol, &mut encoded, empty.clone())
+        .await
+        .unwrap();
+    let reference = hex::decode("04000000a14e289504000000").unwrap();
+    assert_eq!(encoded.into_inner(), reference);
+    assert_eq!(
+        codec
+            .read_response(&protocol, &mut Cursor::new(reference))
+            .await
+            .unwrap(),
+        empty
+    );
+    let legacy = hex::decode("03000000c9d30567040000").unwrap();
+    assert!(
+        codec
+            .read_response(&protocol, &mut Cursor::new(legacy))
+            .await
+            .is_err()
+    );
+    let no_progress = hex::decode("04000000f8b0413b04000080").unwrap();
+    assert!(
+        codec
+            .read_response(&protocol, &mut Cursor::new(no_progress))
+            .await
+            .is_err()
+    );
+}
