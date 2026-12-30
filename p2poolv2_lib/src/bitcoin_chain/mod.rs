@@ -10,6 +10,7 @@
 
 mod core;
 mod index;
+mod migration;
 mod relay;
 pub(crate) use relay::MAX_CARRIED_HEADERS;
 pub mod rules;
@@ -46,6 +47,10 @@ pub enum AncestryError {
     Store(#[from] StoreError),
     #[error("Bitcoin parent {0} is unknown")]
     Unknown(BlockHash),
+    #[error(
+        "missing Bitcoin parent in existing share history: {0}. Sync Core or start a new store with a peer that knows this branch"
+    )]
+    LegacyParent(BlockHash),
     #[error("Bitcoin height differs from the verified parent")]
     HeightMismatch,
     #[error("Bitcoin ancestry store unavailable")]

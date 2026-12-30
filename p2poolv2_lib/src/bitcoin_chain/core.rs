@@ -7,6 +7,7 @@
 //! a concurrent Core reorg cannot splice unrelated branches.
 
 use super::index::HeaderIndex;
+use super::migration::check_legacy_parents;
 use super::{AncestryError, BitcoinChain, Result, unix_time};
 use crate::config::Chain;
 use crate::shares::share_block::ShareHeader;
@@ -146,9 +147,6 @@ impl BitcoinChain {
             return Err(AncestryError::HeightMismatch);
         }
         let tip: BlockHash = request(rpc, "getblockhash", vec![json!(height)]).await?;
-        if new_store {
-            store.add_bitcoin_headers(activation, seed).await?;
-        }
         let service = Arc::new(Self {
             network,
             activation,
@@ -157,9 +155,41 @@ impl BitcoinChain {
             index: RwLock::new(restored),
             writer: Mutex::new(()),
         });
-        service.sync_parent(rpc, tip, height).await?;
+        if new_store {
+            let missing = service.missing_headers(rpc, tip, height).await?;
+            service.initialise_history(seed, missing).await?;
+            service.write()?.set_tip(tip, height)?;
+        } else {
+            service.sync_parent(rpc, tip, height).await?;
+        }
         info!("Bitcoin ancestry ready at {tip} height {height}, share activation {activation}");
         Ok(service)
+    }
+
+    /// A legacy store may contain an orphan the local node never saw.
+    /// Verify every required parent before committing the first schedule.
+    /// No peer-provided hash can trigger an RPC, including on migration.
+    pub(super) async fn initialise_history(
+        self: &Arc<Self>,
+        mut seed: Vec<(u32, Header)>,
+        missing: Vec<Header>,
+    ) -> Result<()> {
+        let service = Arc::clone(self);
+        let (history, entries) = tokio::task::spawn_blocking(move || {
+            let entries = service
+                .write()?
+                .verify(service.network, &missing, unix_time()?)?;
+            seed.extend_from_slice(&entries);
+            check_legacy_parents(&service.store, &seed)?;
+            Ok::<_, AncestryError>((seed, entries))
+        })
+        .await
+        .map_err(|_| AncestryError::Unavailable)??;
+        self.store
+            .add_bitcoin_headers(self.activation, history)
+            .await?;
+        self.write()?.extend(entries);
+        Ok(())
     }
 
     /// Only called for local Core work. Peer-supplied hashes never trigger
@@ -179,6 +209,19 @@ impl BitcoinChain {
                 };
             }
         }
+        let missing = self.missing_headers(rpc, tip, height).await?;
+        for segment in missing.chunks(IMPORT_BATCH) {
+            self.import(segment).await?;
+        }
+        self.write()?.set_tip(tip, height)
+    }
+
+    async fn missing_headers(
+        &self,
+        rpc: &BitcoindRpcClient,
+        tip: BlockHash,
+        height: u32,
+    ) -> Result<Vec<Header>> {
         let mut cursor = tip;
         let mut position = height;
         let mut missing = Vec::new();
@@ -194,9 +237,6 @@ impl BitcoinChain {
             return Err(AncestryError::HeightMismatch);
         }
         missing.reverse();
-        for segment in missing.chunks(IMPORT_BATCH) {
-            self.import(segment).await?;
-        }
-        self.write()?.set_tip(tip, height)
+        Ok(missing)
     }
 }

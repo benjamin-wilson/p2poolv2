@@ -12,6 +12,7 @@ use crate::node::behaviour::request_response::{
 };
 use crate::node::messages::{Message, ShareHeaderBatch};
 use crate::shares::share_block::ShareBlock;
+use crate::store::Store;
 use crate::test_utils::{TestShareBlockBuilder, setup_test_chain_store_handle};
 use bitcoin::Network;
 use bitcoin::blockdata::constants::genesis_block;
@@ -312,6 +313,60 @@ async fn local_core_link_is_checked_and_restored_without_peer_rpc() {
             .unwrap(),
         Some(8)
     );
+}
+
+#[tokio::test]
+async fn upgrade_requires_both_legacy_share_and_uncle_parents_before_pinning() {
+    let genesis = ShareBlock::build_genesis_for_network(Chain::Regtest).unwrap();
+    let root = genesis.header.bitcoin_header;
+    let first: Header = deserialize_hex(FIRST).unwrap();
+    let second: Header = deserialize_hex(SECOND).unwrap();
+    let (store, _directory) = setup_test_chain_store_handle(true).await;
+    store.init_or_setup_genesis(genesis.clone()).await.unwrap();
+    let reader = store.store_handle();
+    let database = reader.store();
+    let mut uncle = TestShareBlockBuilder::new()
+        .prev_share_blockhash(genesis.block_hash().to_string())
+        .build();
+    uncle.header.bitcoin_header.prev_blockhash = second.block_hash();
+    let mut share = TestShareBlockBuilder::new()
+        .prev_share_blockhash(genesis.block_hash().to_string())
+        .uncles(vec![uncle.block_hash()])
+        .build();
+    share.header.bitcoin_header.prev_blockhash = first.block_hash();
+    let mut batch = Store::get_write_batch();
+    database
+        .add_share_header(&uncle.header, &mut batch)
+        .unwrap();
+    database.commit_batch(batch).unwrap();
+    database.push_to_candidate_chain(&share).unwrap();
+    let chain = Arc::new(BitcoinChain {
+        network: Chain::Regtest,
+        activation: 12,
+        genesis_share: genesis.block_hash(),
+        store: reader.clone(),
+        index: RwLock::new(HeaderIndex::new(vec![(0, root)])),
+        writer: Mutex::new(()),
+    });
+    assert!(matches!(
+        chain.initialise_history(vec![(0, root)], Vec::new()).await,
+        Err(AncestryError::LegacyParent(hash)) if hash == first.block_hash()
+    ));
+    assert!(matches!(
+        chain.initialise_history(vec![(0, root)], vec![first]).await,
+        Err(AncestryError::LegacyParent(hash)) if hash == second.block_hash()
+    ));
+    assert_eq!(database.bitcoin_ancestry_height().unwrap(), None);
+    assert!(database.bitcoin_headers().unwrap().is_empty());
+    assert!(!chain.read().unwrap().contains(&first.block_hash()));
+    chain
+        .initialise_history(vec![(0, root)], vec![first, second])
+        .await
+        .unwrap();
+    assert_eq!(database.bitcoin_ancestry_height().unwrap(), Some(12));
+    assert_eq!(database.bitcoin_headers().unwrap().len(), 3);
+    chain.require_parent(&share.header).unwrap();
+    chain.require_parent(&uncle.header).unwrap();
 }
 
 #[tokio::test]
