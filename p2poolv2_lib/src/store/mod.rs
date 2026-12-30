@@ -18,6 +18,7 @@ use std::sync::{Arc, RwLock};
 use tracing::debug;
 use writer::StoreError;
 
+mod bitcoin_headers;
 pub mod block_tx_metadata;
 pub mod column_families;
 pub mod dag_store;

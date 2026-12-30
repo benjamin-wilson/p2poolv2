@@ -19,6 +19,7 @@ use crate::accounting::payout::simple_pplns::SimplePplnsShare;
 use crate::shares::share_block::{ShareBlock, ShareHeader};
 use crate::store::Store;
 use crate::store::prune_blocks::PruneStats;
+use bitcoin::block::Header;
 use bitcoin::{BlockHash, TxMerkleNode, Txid};
 use std::error::Error;
 use std::fmt;
@@ -107,6 +108,12 @@ impl From<bitcoin::consensus::encode::Error> for StoreError {
 /// Fire-and-forget commands don't need responses.
 #[derive(Debug)]
 pub enum WriteCommand {
+    /// Persist verified Bitcoin headers before dependent shares.
+    AddBitcoinHeaders {
+        activation: u32,
+        entries: Vec<(u32, Header)>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
     /// Add a share to the store
     AddShareBlock {
         share: ShareBlock,
@@ -339,6 +346,13 @@ impl StoreWriter {
                         Ok(upgraded)
                     });
                 let _ = reply.send(result);
+            }
+            WriteCommand::AddBitcoinHeaders {
+                activation,
+                entries,
+                reply,
+            } => {
+                let _ = reply.send(self.store.add_bitcoin_headers(activation, &entries));
             }
             WriteCommand::AddHeaderTemplateMerkleBranches { entries, reply } => {
                 let mut batch = Store::get_write_batch();
