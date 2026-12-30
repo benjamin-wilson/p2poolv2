@@ -6,6 +6,7 @@
 //! Core 32.1, setmocktime 1700000000, generatetodescriptor with raw(51)
 //! and raw(52) after invalidating the first branch.
 
+use super::core::anchor_height;
 use super::*;
 use crate::accounting::payout::sharechain_pplns::pplns_window::PAYOUT_DEPTH;
 use crate::node::behaviour::request_response::{
@@ -44,6 +45,32 @@ const NEPHEW: &str = concat!(
     "00000020495b5bd4cb9ece4d8b07534e47565b76da509312cb5c9201ba76d535b758e60d84ff1596",
     "2ef047cf62ff45a8e0ee95df8595581cb4c56b41ddd984caa75e8ebd01f15365ffff7f2000000000"
 );
+
+#[test]
+fn bitcoin_context_starts_at_the_embedded_blocks_actual_height() {
+    for (network, expected) in [
+        (Chain::Main, 949_196),
+        (Chain::Testnet4, 157_012),
+        (Chain::Testnet5, 35),
+        (Chain::Signet, 0),
+        (Chain::Regtest, 0),
+    ] {
+        let share = ShareBlock::build_genesis_for_network(network).unwrap();
+        assert_eq!(
+            anchor_height(network, &share.header.bitcoin_header).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn context_refuses_another_networks_bitcoin_anchor() {
+    let share = ShareBlock::build_genesis_for_network(Chain::Regtest).unwrap();
+    assert!(matches!(
+        anchor_height(Chain::Signet, &share.header.bitcoin_header),
+        Err(AncestryError::Malformed(_))
+    ));
+}
 
 #[test]
 fn side_paths_follow_the_paying_parent_even_after_a_local_reorg() {

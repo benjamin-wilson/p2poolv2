@@ -10,12 +10,13 @@ use super::index::HeaderIndex;
 use super::migration::check_legacy_parents;
 use super::{AncestryError, BitcoinChain, Result, unix_time};
 use crate::config::Chain;
+use crate::shares::genesis::genesis_data;
 use crate::shares::share_block::ShareHeader;
 use crate::store::writer::StoreHandle;
 use bitcoin::block::Header;
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::consensus::encode;
-use bitcoin::{BlockHash, hashes::Hash};
+use bitcoin::{Block, BlockHash, hashes::Hash};
 use bitcoindrpc::BitcoindRpcClient;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -58,16 +59,36 @@ async fn read_header(rpc: &BitcoindRpcClient, hash: BlockHash) -> Result<Header>
     Ok(header)
 }
 
+/// The height serialized into the mainnet genesis share differs from the
+/// Bitcoin block's BIP34 height. Changing it would change the share hash.
+/// Read the actual height from the fixed block after checking its coinbase
+/// commitment. Signet and regtest start at Bitcoin height zero.
+pub(super) fn anchor_height(network: Chain, header: &Header) -> Result<u32> {
+    let data =
+        genesis_data(network).map_err(|_| AncestryError::Malformed("missing Bitcoin anchor"))?;
+    let block: Block = encode::deserialize(data.bitcoin_block)
+        .map_err(|_| AncestryError::Malformed("invalid Bitcoin anchor"))?;
+    if block.header != *header || !block.check_merkle_root() {
+        return Err(AncestryError::Malformed("Bitcoin anchor mismatch"));
+    }
+    if header.prev_blockhash == BlockHash::all_zeros() {
+        return Ok(0);
+    }
+    let height = block
+        .bip34_block_height()
+        .map_err(|_| AncestryError::Malformed("invalid Bitcoin anchor height"))?;
+    u32::try_from(height).map_err(|_| AncestryError::HeightMismatch)
+}
+
 /// Only the fixed history behind the share genesis anchor is trusted. Fetch
 /// back through the start of its retarget period plus median-time context.
 /// Every hash is pinned by its successor, including after a cold restart.
 async fn context(
     rpc: &BitcoindRpcClient,
     genesis: &ShareHeader,
+    height: u32,
     stored: &[(u32, Header)],
 ) -> Result<Vec<(u32, Header)>> {
-    let height =
-        u32::try_from(genesis.bitcoin_height).map_err(|_| AncestryError::HeightMismatch)?;
     if height == 0 {
         return Ok(vec![(0, genesis.bitcoin_header)]);
     }
@@ -113,10 +134,9 @@ impl BitcoinChain {
         } else {
             genesis_block(network.bitcoin_network()).block_hash()
         };
+        let anchor = anchor_height(network, &genesis.bitcoin_header)?;
         let actual: BlockHash = request(rpc, "getblockhash", vec![json!(0)]).await?;
-        if actual != expected
-            || (genesis.bitcoin_height == 0 && genesis.bitcoin_header.block_hash() != expected)
-        {
+        if actual != expected || (anchor == 0 && genesis.bitcoin_header.block_hash() != expected) {
             return Err(AncestryError::Malformed("unexpected Core network"));
         }
         let reader = store.clone();
@@ -133,7 +153,7 @@ impl BitcoinChain {
         })
         .await
         .map_err(|_| AncestryError::Unavailable)??;
-        let seed = context(rpc, genesis, &stored).await?;
+        let seed = context(rpc, genesis, anchor, &stored).await?;
         let new_store = stored.is_empty();
         let mut index = HeaderIndex::new(seed.clone());
         let restored = tokio::task::spawn_blocking(move || {
@@ -143,7 +163,7 @@ impl BitcoinChain {
         .await
         .map_err(|_| AncestryError::Unavailable)??;
         let height: u32 = request(rpc, "getblockcount", Vec::new()).await?;
-        if u64::from(height) < genesis.bitcoin_height.saturating_sub(1) {
+        if height < anchor.saturating_sub(1) {
             return Err(AncestryError::HeightMismatch);
         }
         let tip: BlockHash = request(rpc, "getblockhash", vec![json!(height)]).await?;

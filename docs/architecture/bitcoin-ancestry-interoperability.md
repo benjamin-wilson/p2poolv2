@@ -35,6 +35,13 @@ node. The ordinary chain bootstrap stays unchanged.
 
 ## Upgrading existing history
 
+Anchor the local Bitcoin index to the block bundled with share genesis.
+Verify its Merkle root and use the coinbase height, or zero for a Bitcoin
+genesis block. The current mainnet fixture commits to Bitcoin block
+949196. Its share header serializes 920527. Changing that field would
+change the share-chain identity, so it stays untouched. See
+[#1033](https://github.com/p2poolv2/p2poolv2/issues/1033).
+
 A legacy share may refer to a Bitcoin orphan that Core never saw.
 A fresh peer must be able to replay the same history as a migrated
 store. This proposal keeps the previous acceptance rules for shares
