@@ -79,6 +79,7 @@ function dashboard() {
         shares: [],
         sharesError: "",
         sharesPage: 0,
+        sharesRequestId: 0,
         sharesPerPage: 10,
         foundBlocks: [],
         foundBlocksTotal: 0,
@@ -282,6 +283,10 @@ function dashboard() {
         },
 
         async fetchShares() {
+            var requestId = ++this.sharesRequestId;
+            var isStale = () =>
+                !this.authenticated || requestId !== this.sharesRequestId;
+            var previousShares = new Set(this.shares);
             this.sharesError = "";
 
             try {
@@ -289,6 +294,7 @@ function dashboard() {
                     headers: { Authorization: "Basic " + this.credentials },
                 });
 
+                if (isStale()) return;
                 if (!response.ok) {
                     this.sharesError =
                         "Failed to fetch shares: " + response.status;
@@ -296,8 +302,19 @@ function dashboard() {
                 }
 
                 var data = await response.json();
+                if (isStale()) return;
+                if (this.shares.length > 0) {
+                    var snapshotHeight = data.shares[0]?.height ?? -1;
+                    var newerShares = this.shares.filter(
+                        (share) =>
+                            !previousShares.has(share) &&
+                            share.height > snapshotHeight,
+                    );
+                    data.shares = newerShares.concat(data.shares).slice(0, 1000);
+                }
                 this.shares = data.shares;
             } catch (err) {
+                if (isStale()) return;
                 this.sharesError = "Connection failed: " + err.message;
             }
         },
@@ -404,6 +421,7 @@ function dashboard() {
         },
 
         logout() {
+            this.sharesRequestId++;
             this.closeWebSocket();
             this.stopFoundBlocksRefresh();
             this.foundBlocks = [];
