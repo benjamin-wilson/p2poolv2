@@ -14,7 +14,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-# Opt in to replenishing outbound connections from known Kademlia peers.
+# With network.dns_seed enabled, try one known Kademlia peer per reconnect
+# tick until eight outbound peers are connected in addition to dial_peers.
 experimental-outbound-refill = []
 hydrapool-pplns-accounting = []
 test-utils = ["dep:rand", "dep:tempfile", "p2poolv2_config/test-utils"]
