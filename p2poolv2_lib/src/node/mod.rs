@@ -416,13 +416,16 @@ impl Node {
     }
 
     /// Close every link to the peer if it has stayed connected since the
-    /// response. Only the responding link supplies an address for history.
+    /// response. Remove the peer from discovery so the next refill does
+    /// not undo the disconnect. Only the responding link supplies an
+    /// address for history.
     fn disconnect_for_invalid_block(&mut self, source: ResponseSource) {
         if self
             .connection_tracker
             .connected_since(&source.peer, source.received_at)
             && self.swarm.disconnect_peer_id(source.peer).is_ok()
         {
+            self.swarm.behaviour_mut().remove_peer(&source.peer);
             self.peer_address_book
                 .record_invalid_block_disconnect(source.connection_id, Instant::now());
         }
@@ -641,7 +644,6 @@ impl Node {
                 info!(
                     "Disconnected from peer: {peer_id} on connection {connection_id} ({close_cause})"
                 );
-                self.swarm.behaviour_mut().remove_peer(&peer_id);
                 self.request_response_handler.remove_peer(&peer_id);
                 let _ = self
                     .monitoring_event_sender
@@ -1826,7 +1828,7 @@ mod tests {
         node.swarm
             .dial(
                 DialOpts::unknown_peer_id()
-                    .address(address)
+                    .address(address.clone())
                     .allocate_new_port()
                     .build(),
             )
@@ -1850,14 +1852,23 @@ mod tests {
                     }
                 }
             };
+            let routing = &mut node.swarm.behaviour_mut().kademlia;
+            routing.add_address(&peer, address);
+            assert!(routing.kbuckets().next().is_some());
             node.disconnect_for_invalid_block(ResponseSource::new(peer, responding_link));
             while node.swarm.is_connected(&peer) {
-                node.swarm.select_next_some().await;
+                if let event @ SwarmEvent::ConnectionClosed { .. } =
+                    node.swarm.select_next_some().await
+                {
+                    node.handle_swarm_event(event).unwrap();
+                }
             }
         })
         .await
         .expect("both connections must close after a consensus failure");
         remote_task.abort();
+        let routing = &mut node.swarm.behaviour_mut().kademlia;
+        assert!(routing.kbuckets().next().is_none());
     }
 
     fn connection_closed(
@@ -1954,5 +1965,43 @@ mod tests {
 
         assert_eq!(cause, "I/O error: ConnectionReset");
         assert!(!cause.contains("onion"));
+    }
+
+    /// The last close of a peer must leave its address in the Kademlia
+    /// routing table, so the node can read it later.
+    #[tokio::test]
+    async fn test_last_connection_close_keeps_peer_in_routing_table() {
+        let mut node = build_test_node(build_test_config("/ip4/127.0.0.1/tcp/0", None));
+        let peer = PeerId::random();
+        node.swarm
+            .behaviour_mut()
+            .kademlia
+            .add_address(&peer, "/ip4/1.2.3.4/tcp/46884".parse().unwrap());
+        let in_table_before_close = node
+            .swarm
+            .behaviour_mut()
+            .kademlia
+            .kbuckets()
+            .any(|bucket| {
+                bucket
+                    .iter()
+                    .any(|entry| entry.node.key.preimage() == &peer)
+            });
+        assert!(in_table_before_close);
+
+        node.handle_swarm_event(connection_closed(peer, 1, 0))
+            .unwrap();
+
+        let in_table_after_close = node
+            .swarm
+            .behaviour_mut()
+            .kademlia
+            .kbuckets()
+            .any(|bucket| {
+                bucket
+                    .iter()
+                    .any(|entry| entry.node.key.preimage() == &peer)
+            });
+        assert!(in_table_after_close);
     }
 }
